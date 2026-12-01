@@ -432,6 +432,10 @@ pub struct Capabilities {
     implementation: Implementation,
 }
 impl Capabilities {
+    /// Flashed firmware (or RAM-flash equivalent): all SET requests supported.
+    pub(crate) const FIRMWARE: Self = Self {
+        implementation: Implementation::Firmware,
+    };
     /// The Pioneer runtime's requests: what [`pioneer_identity`] parses to.
     pub(crate) const PIONEER_RUNTIME: Self = Self {
         implementation: Implementation::PioneerRuntime,

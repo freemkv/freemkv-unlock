@@ -26,9 +26,6 @@ mod vid;
 // harness armed `Encryption=off` can read the VID with NO cert AKE and prove no
 // SEND KEY crossed the bus.
 pub use vid::read_aacs_vid;
-// `ld` is public only for its drive-profile catalog + (under `emulation`) the handshake wire
-// format bdemu needs; the unlocker impl stays `pub(crate)`.
-pub mod ld;
 // `renesas` is public for its `is_renesas` drive-probe (dead bus vs. "not a Renesas drive");
 // its backend is owned by the common freemkv unlocker.
 pub use freemkv::renesas;
@@ -51,7 +48,7 @@ pub use firmware::{
     Verb,
 };
 pub use freemkv::FreemkvUnlocker;
-pub use ld::LdUnlocker;
+pub use freemkv::mediatek;
 
 /// Drive identity an unlocker matches against — four raw INQUIRY-derived fields,
 /// filled by the consumer (this crate parses no INQUIRY itself).
@@ -168,7 +165,7 @@ pub enum UnlockError {
 /// NOTE: drive tuning (e.g. SET CD SPEED to lift riplock) is deliberately NOT
 /// here — that is the consumer's concern, not bus removal.
 pub trait Unlocker: Send + Sync {
-    /// Short, stable identifier for this unlocker (e.g. "freemkv", "LD",
+    /// Short, stable identifier for this unlocker (e.g. "freemkv",
     /// "AACS", "DVD"). The ONE place a name lives — apps render the
     /// unlocker report from `name()`, never hardcoding names, so adding/removing
     /// an unlocker updates every report with no app change.
@@ -211,12 +208,12 @@ pub(crate) fn fallthrough(
     }
 }
 
-/// Name of the first firmware unlocker (freemkv, then LD) that
-/// [claims](Unlocker::claims) this drive by identity, or `None`. A pure lookup
-/// — does NOT touch the drive or unlock anything. The disc-kind-keyed
-/// unlockers (AACS / CSS) claim no drive, so they never match here.
+/// Name of the first firmware unlocker that [claims](Unlocker::claims) this
+/// drive by identity, or `None`. A pure lookup — does NOT touch the drive or
+/// unlock anything. The disc-kind-keyed unlockers (AACS / CSS) claim no drive,
+/// so they never match here.
 pub fn unlocker_name(drive_id: &DriveId) -> Option<&'static str> {
-    let chain: [&dyn Unlocker; 2] = [&FreemkvUnlocker::new(), &LdUnlocker::new()];
+    let chain: [&dyn Unlocker; 1] = [&FreemkvUnlocker::new()];
     chain
         .into_iter()
         .find(|u| u.claims(drive_id))

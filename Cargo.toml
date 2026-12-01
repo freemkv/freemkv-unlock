@@ -9,12 +9,6 @@ repository = "https://github.com/freemkv/freemkv-unlock"
 # NEVER crates.io: this crate carries drive firmware. Consumed only by git tag.
 publish = false
 
-[features]
-# Off by default. Exposes ld's unlock-handshake wire format (`UNLOCK_MARKER`,
-# `is_unlock_read_buffer`) for the bdemu test-emulator, which impersonates an
-# ld-unlockable drive. Real clients never enable it and keep the generic API.
-emulation = []
-
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -32,6 +26,11 @@ rand = "0.10"
 zeroize = { version = "1", features = ["derive"] }
 # Pioneer/Renesas vendor CDB constructors (identity read, gated memory read, knock).
 pioneer-optical = { version = "0.12.3", features = ["firmware-info", "drive"] }
+# MediaTek MT1959/MT1939: drive identification (INQUIRY + boot banner), image
+# analysis (command dispatch, free-space, SRAM), and CDB constructors.
+mediatek-optical = { version = "=3.1.0", features = ["drive", "image", "analysis"] }
+# Thumb-1/T2 instruction encoder/decoder for the MediaTek RAM-flash handler.
+thumb-asm = "=0.15.0"
 h8-asm = "0.5"
 anyhow = "1"
 

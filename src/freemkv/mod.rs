@@ -82,9 +82,7 @@ impl FreemkvUnlocker {
 
     /// Install the device-specific MediaTek live loader: `claims_in` asks it
     /// `is_mediatek` (no probe); it loads only after the common probe fails.
-    /// Not wired to a production caller yet.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn with_mediatek_loader(mut self, loader: Box<MediatekLoader>) -> Self {
+    pub fn with_mediatek_loader(mut self, loader: Box<MediatekLoader>) -> Self {
         self.mediatek_loader = Some(loader);
         self
     }
@@ -231,6 +229,9 @@ impl FreemkvUnlocker {
                 })
             }
             Some(_) => Box::new(renesas::Backend::new()),
+            None if mediatek::oem::probe(scsi)? => {
+                return self.load_oem_mediatek(scsi);
+            }
             None if self
                 .mediatek_loader
                 .as_ref()
@@ -241,18 +242,6 @@ impl FreemkvUnlocker {
                     .as_ref()
                     .ok_or(UnlockError::NotApplicable)?;
                 return self.load_mediatek(scsi, loader.as_ref());
-            }
-            // A drive the LD unlocker claims by identity is not Renesas: it never gets
-            // the Renesas probe, so a faulted bus there cannot stop LD from running (#75).
-            None if crate::ld::profiles()
-                .is_some_and(|c| crate::ld::LdUnlocker::claims_in(c, drive_id)) =>
-            {
-                tracing::info!(
-                    target: "freemkv::disc",
-                    phase = "renesas_probe_skipped",
-                    "drive is claimed by the LD unlocker; not sending the Renesas identity probe"
-                );
-                return Err(UnlockError::NotApplicable);
             }
             None if renesas::is_renesas(scsi)? => Box::new(renesas::Backend::new()),
             None => return Err(UnlockError::NotApplicable),
@@ -322,6 +311,17 @@ impl FreemkvUnlocker {
         result
     }
 
+    fn load_oem_mediatek(&self, scsi: &mut dyn ScsiTransport) -> BackendResult<Unlocked> {
+        tracing::info!(
+            target: "freemkv::disc",
+            phase = "oem_mediatek_detected",
+            "MediaTek drive detected via boot banner; loading OEM RAM-flash backend"
+        );
+        let mut backend = mediatek::oem::Backend::new();
+        backend.prepare(scsi, false)?;
+        self.unlock_backend(scsi, &mut backend, false)
+    }
+
     fn activate_backend(
         &self,
         scsi: &mut dyn ScsiTransport,
@@ -359,20 +359,10 @@ impl FreemkvUnlocker {
 }
 
 impl FreemkvUnlocker {
-    // freemkv owns the Renesas section of `catalog`, plus MediaTek drives its
-    // configured live loader recognises.
-    pub(crate) fn claims_in(
-        &self,
-        catalog: Option<&crate::ld::Profiles>,
-        id: &crate::DriveId,
-    ) -> bool {
-        catalog
-            .and_then(|c| c.get(id))
-            .is_some_and(|m| m.platform == crate::ld::Platform::Renesas)
-            || self
-                .mediatek_loader
-                .as_ref()
-                .is_some_and(|loader| loader.is_mediatek(id))
+    pub(crate) fn claims_in(&self, id: &crate::DriveId) -> bool {
+        self.mediatek_loader
+            .as_ref()
+            .is_some_and(|loader| loader.is_mediatek(id))
     }
 }
 
@@ -382,7 +372,7 @@ impl Unlocker for FreemkvUnlocker {
     }
 
     fn claims(&self, id: &crate::DriveId) -> bool {
-        self.claims_in(crate::ld::profiles(), id)
+        self.claims_in(id)
     }
 
     /// Recognise the drive by its IDENTITY knock, lift riplock/region and open
