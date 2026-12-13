@@ -1,0 +1,79 @@
+# yaml-language-server: $schema=https://modernci.dev/schema/ci.json
+# Imported from .github/workflows/ci.yml, .github/workflows/comment-guard.yml, .github/workflows/doc-links.yml, .github/workflows/identity-guard.yml, .github/workflows/leak-guard.yml, .github/workflows/qa.yml by import-github-actions 0.0.0.
+# Would extend: pack/rust (check packs are not in the config yet; the flattened equivalent is below).
+# Scripts read GITHUB_* variables: needs env_compat: github.
+checks:
+  # from .github/workflows/ci.yml:44 (job resolve-msrv)
+  resolve-msrv:
+    run: "echo \"v=$(grep -m1 '^rust-version' Cargo.toml | sed -E 's/.*\\\"([^\\\"]+)\\\".*/\\1/')\" >> \"$GITHUB_OUTPUT\""
+  # from .github/workflows/ci.yml:61 (job changelog)
+  changelog:
+    run: |-
+      set -e
+      # Require a CHANGELOG entry for the crate version on main
+      set -euo pipefail
+      version=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+      if grep -qE "^## \[${version}\]" CHANGELOG.md; then
+        echo "CHANGELOG.md has an entry for ${version}."
+        exit 0
+      fi
+      msg="CHANGELOG.md has no '## [${version}]' entry"
+      if [ "${GITHUB_REF_NAME:-}" = "main" ] || [ "${GITHUB_BASE_REF:-}" = "main" ]; then
+        echo "::error::${msg} — main requires a changelog entry for the released version."
+        exit 1
+      fi
+      echo "::warning::${msg} (allowed on ${GITHUB_REF_NAME:-unknown}; required before it can reach main)."
+  # from .github/workflows/ci.yml:82 (job lint)
+  # would extend: pack/rust (from dtolnay/rust-toolchain at line 91)
+  # would extend: pack/rust (build cache from Swatinem/rust-cache at line 98)
+  lint:
+    run: |-
+      set -e
+      cargo fmt --check
+      cargo +stable clippy --all-targets -- -D warnings
+    tools:
+      "rust": "stable"
+    needs: ["resolve-msrv"]
+  # from .github/workflows/ci.yml:105 (job test)
+  # would extend: pack/rust (build cache from Swatinem/rust-cache at line 113)
+  test:
+    run: |-
+      set -e
+      cargo test --tests
+      cargo test --tests --features emulation
+      cargo test --doc --all-features
+    needs: ["resolve-msrv"]
+  # from .github/workflows/ci.yml:126 (job consumers)
+  # NOT CONVERTED line 133: uses freemkv/.github/.github/actions/checkout-siblings@v1 (needs actions-compat)
+  # would extend: pack/rust (from dtolnay/rust-toolchain at line 143)
+  # would extend: pack/rust (build cache from Swatinem/rust-cache at line 144)
+  consumers:
+    run: |-
+      set -e
+      # Point libfreemkv at THIS commit
+      mkdir -p libfreemkv/.cargo
+      printf '[patch.crates-io]\nfreemkv-unlock = { path = "../freemkv-unlock" }\n' > libfreemkv/.cargo/config.toml
+      (
+      cd libfreemkv
+      cargo +stable build --all-targets
+      )
+      (
+      cd bdemu
+      cargo +stable build --all-targets
+      )
+    tools:
+      "rust": "stable"
+  # from .github/workflows/ci.yml:160 (job coverage)
+  # would extend: pack/rust (build cache from Swatinem/rust-cache at line 169)
+  # NOT CONVERTED line 172: uses taiki-e/install-action@cargo-llvm-cov (needs actions-compat)
+  # NOT CONVERTED line 178: codecov/codecov-action (coverage upload; would be a compat step with required: false)
+  coverage:
+    run: "cargo llvm-cov --workspace --lcov --output-path lcov.info"
+    needs: ["resolve-msrv"]
+  # from .github/workflows/ci.yml:190 (job deny)
+  # would extend: pack/rust (from dtolnay/rust-toolchain at line 195)
+  # NOT CONVERTED line 196: uses EmbarkStudios/cargo-deny-action@v2 (needs actions-compat)
+  deny:
+    run: "true"
+    tools:
+      "rust": "stable"
