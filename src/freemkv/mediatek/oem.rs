@@ -1146,7 +1146,7 @@ fn oem_poke_word(scsi: &mut dyn ScsiTransport, addr: u32, value: u32) -> Result<
 }
 
 fn oem_poke_byte(scsi: &mut dyn ScsiTransport, addr: u32, value: u8) -> Result<(), UnlockError> {
-    let cdb = mediatek_optical::cdb::oem_poke_byte((addr >> 24) as u8, addr & 0x00FF_FFFF, value);
+    let cdb = mediatek_optical::cdb::oem_poke_byte(addr, value);
     let mut empty = [0u8; 0];
     match scsi.execute(&cdb, DataDirection::None, &mut empty, 5_000) {
         Ok(r) if r.status == 0 => Ok(()),
@@ -1179,7 +1179,7 @@ fn oem_peek_word(scsi: &mut dyn ScsiTransport, addr: u32) -> Result<[u8; 4], Unl
 }
 
 fn oem_peek_byte(scsi: &mut dyn ScsiTransport, addr: u32) -> Result<u8, UnlockError> {
-    let cdb = mediatek_optical::cdb::oem_peek_byte((addr >> 24) as u8, addr & 0x00FF_FFFF);
+    let cdb = mediatek_optical::cdb::oem_peek_byte(addr);
     let mut buf = [0u8; 1];
     match scsi.execute(&cdb, DataDirection::FromDevice, &mut buf, 5_000) {
         Ok(r) if r.status == 0 && r.bytes_transferred >= 1 => Ok(buf[0]),
