@@ -1,11 +1,9 @@
-//! MediaTek live-loader: trait + OEM runtime probe.
+//! MediaTek live-loader seam.
 //!
 //! The common freemkv API is probed first. If it is absent and the drive is
-//! identified as MediaTek (via [`oem::probe`]), a runtime implementation is
-//! loaded via MODE SELECT + F1 (the OEM pre-dispatch hook). Detection uses
-//! [`mediatek_optical::drive::identify`] — no profile database.
-
-pub mod oem;
+//! identified as MediaTek, a caller-provided loader may install the runtime
+//! implementation. The device-specific patching strategy intentionally lives
+//! outside this crate until its protocol is defined.
 
 use crate::scsi::ScsiTransport;
 use crate::{DriveId, UnlockError};
