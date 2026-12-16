@@ -6,6 +6,10 @@
 
 - Aligned the component version with the freemkv 1.8.12 release. No behavioral changes.
 
+### Fixed
+
+- The locked serde_json is 1.0.157, for RUSTSEC-2026-0649, -0650 and -0659.
+
 ## [1.8.11] — 2026-11-21
 
 ### Changed
