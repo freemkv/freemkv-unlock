@@ -559,18 +559,119 @@ mod hook {
         Ok(())
     }
 
+    /// Scan decoded H8S 32-bit operand instructions for references inside controller RAM.
+    /// Decoding real instructions avoids cross-instruction false positives from raw 4-byte scans.
+    fn decoded_controller_refs(image: &[u8], controller_base: u32) -> Vec<Range> {
+        use h8_asm::isa::{Ea, Operand, decode_insn};
+        use h8_asm::{Mode, Target};
+        let end = controller_base.saturating_add(0x400000);
+        let mut refs = Vec::new();
+        let mut i = 0usize;
+        while i + 6 <= image.len() {
+            let b0 = image[i];
+            let b1 = image[i + 1];
+            let candidate = if b0 == 0x7a && (b1 & 0x88) == 0 {
+                let v =
+                    u32::from_be_bytes([image[i + 2], image[i + 3], image[i + 4], image[i + 5]]);
+                (controller_base..end)
+                    .contains(&v)
+                    .then(|| {
+                        decode_insn(&image[i..], Target::H8S2000, Mode::Advanced)
+                            .ok()
+                            .and_then(|d| {
+                                d.insn.operands.iter().find_map(|op| match *op {
+                                    Operand::Immediate { value, bits: 32 } if value == v => Some(v),
+                                    _ => None,
+                                })
+                            })
+                    })
+                    .flatten()
+            } else if (b0 == 0x6a || b0 == 0x6b) && ((b1 & 0x70) == 0x20) {
+                let v =
+                    u32::from_be_bytes([image[i + 2], image[i + 3], image[i + 4], image[i + 5]]);
+                (controller_base..end)
+                    .contains(&v)
+                    .then(|| {
+                        decode_insn(&image[i..], Target::H8S2000, Mode::Advanced)
+                            .ok()
+                            .and_then(|d| {
+                                d.insn.operands.iter().find_map(|op| match *op {
+                                    Operand::Address(Ea::Absolute { value, bits: 32 })
+                                        if value == v =>
+                                    {
+                                        Some(v)
+                                    }
+                                    _ => None,
+                                })
+                            })
+                    })
+                    .flatten()
+            } else if i + 8 <= image.len()
+                && b0 == 0x01
+                && b1 == 0x00
+                && image[i + 2] == 0x6b
+                && ((image[i + 3] & 0x70) == 0x20)
+            {
+                let v =
+                    u32::from_be_bytes([image[i + 4], image[i + 5], image[i + 6], image[i + 7]]);
+                let matched = (controller_base..end)
+                    .contains(&v)
+                    .then(|| {
+                        decode_insn(&image[i..], Target::H8S2000, Mode::Advanced)
+                            .ok()
+                            .and_then(|d| {
+                                d.insn.operands.iter().find_map(|op| match *op {
+                                    Operand::Address(Ea::Absolute { value, bits: 32 })
+                                        if value == v =>
+                                    {
+                                        Some(v)
+                                    }
+                                    _ => None,
+                                })
+                            })
+                    })
+                    .flatten();
+                if matched.is_some() {
+                    i += 2; // Skip past the inner 6b 2x word so it isn't matched twice.
+                }
+                matched
+            } else {
+                None
+            };
+            if let Some(addr) = candidate {
+                let len = (end - addr).min(4);
+                if let Ok(r) = Range::new(addr, len) {
+                    refs.push(r);
+                }
+            }
+            i += 2;
+        }
+        refs
+    }
+
     /// Validate the live firmware and runtime guards, then select a reviewed reservation.
+    #[cfg(test)]
     pub fn find_free_space(
         connection: &mut dyn ScsiTransport,
         profile: &Profile,
         size: u32,
         alignment: u32,
     ) -> Result<FreeSpace> {
+        find_free_space_with_image(connection, profile, size, alignment, None)
+    }
+
+    fn find_free_space_with_image(
+        connection: &mut dyn ScsiTransport,
+        profile: &Profile,
+        size: u32,
+        alignment: u32,
+        cached_image: Option<&[u8]>,
+    ) -> Result<FreeSpace> {
         ensure!(
             size > 0 && size as usize <= MAX_PAYLOAD,
             "invalid payload size"
         );
-        let mut space = find_free_spaces(connection, profile, alignment)?
+        let mut space = find_free_spaces_with_image(connection, profile, alignment, cached_image)?
             .into_iter()
             .find(|space| space.cpu.length() >= size)
             .context(
@@ -582,23 +683,40 @@ mod hook {
     }
 
     /// All structurally available regions after live firmware/map checks.
+    #[cfg(test)]
     pub fn find_free_spaces(
         connection: &mut dyn ScsiTransport,
         profile: &Profile,
         alignment: u32,
     ) -> Result<Vec<FreeSpace>> {
+        find_free_spaces_with_image(connection, profile, alignment, None)
+    }
+
+    fn find_free_spaces_with_image(
+        connection: &mut dyn ScsiTransport,
+        profile: &Profile,
+        alignment: u32,
+        cached_image: Option<&[u8]>,
+    ) -> Result<Vec<FreeSpace>> {
         validate(profile)?;
-        let image = read(
-            connection,
-            profile,
-            profile.normal_address,
-            profile.normal_length,
-        )?;
+        let owned_image;
+        let image: &[u8] = match cached_image {
+            Some(img) => img,
+            None => {
+                owned_image = read(
+                    connection,
+                    profile,
+                    profile.normal_address,
+                    profile.normal_length,
+                )?;
+                &owned_image
+            }
+        };
         ensure!(
-            sha256(&image) == profile.normal_sha256,
+            sha256(image) == profile.normal_sha256,
             "live firmware hash mismatch"
         );
-        let layout = layout::inspect(&image)?;
+        let layout = layout::inspect(image)?;
         ensure!(
             layout.image_base == Some(profile.normal_address)
                 && !layout.overlay_ranges.is_empty()
@@ -606,7 +724,7 @@ mod hook {
             "unrecognized firmware memory layout"
         );
         guards(connection, profile)?;
-        let derived = discovery::profile(&image)?;
+        let derived = discovery::profile(image)?;
         ensure!(
             profile.pointer_address == derived.pointer_address
                 && profile.original_table == derived.original_table
@@ -640,6 +758,8 @@ mod hook {
                 }
             }
         }
+        // Exclude any controller-RAM address referenced by a decoded 32-bit H8S instruction.
+        occupied.extend(decoded_controller_refs(image, profile.controller_cpu_base));
         Ok(
             layout::free_ranges(&profile.reserved_windows, &occupied, alignment)?
                 .into_iter()
@@ -706,12 +826,24 @@ mod hook {
         ] {
             profile.occupied.push(Range::new(at, length)?);
         }
-        let space = find_free_space(
+        let space = find_free_space_with_image(
             connection,
             &profile,
             trampoline.bytes.len() as u32,
             trampoline.alignment,
+            Some(&image),
         )?;
+        tracing::debug!(
+            target: "freemkv::disc",
+            phase = "renesas_prepare",
+            allocation = format_args!("{:#x}", space.cpu.start()),
+            payload_len = trampoline.bytes.len(),
+            pointer_address = format_args!("{:#x}", profile.pointer_address),
+            vid_slot = format_args!("{:#x}", sites.vid.slot),
+            security_slot = format_args!("{:#x}", sites.security_slot),
+            existing,
+            "Pioneer Renesas hook prepared candidate placement"
+        );
         ensure!(
             read(connection, &profile, profile.pointer_address, 4)?
                 == if existing {
@@ -781,6 +913,14 @@ mod hook {
             space.cpu.start(),
             payload.len() as u32,
         )?;
+        // Issue an intervening read-only vendor identity command so the second
+        // read proves the target SDRAM stayed invariant across real drive work.
+        let _ = generic_cdb(
+            connection,
+            &pioneer_optical::cdb::vendor_identity(),
+            DataDirection::FromDevice,
+            vec![0; pioneer_optical::IDENTITY_LEN],
+        )?;
         ensure!(
             read(
                 connection,
@@ -832,32 +972,63 @@ mod hook {
     }
     pub(super) fn cleanup(connection: &mut dyn ScsiTransport, p: &Prepared) -> Result<()> {
         let profile = &p.profile;
+        tracing::debug!(
+            target: "freemkv::disc",
+            phase = "renesas_cleanup",
+            allocation = format_args!("{:#x}", p.allocation.start()),
+            pointer_address = format_args!("{:#x}", profile.pointer_address),
+            vid_slot = format_args!("{:#x}", p.sites.vid.slot),
+            "Pioneer Renesas cleanup starting"
+        );
         // Always detach first, even after an uncertain/partial activation-pointer write.
-        // Exclusive transport ownership and the pre-write check establish ownership.
+        // Check live value when readable so a drive that already reset back to stock (or
+        // failed before pointer writes) avoids unnecessary WRITE BUFFER commands.
         let mut pointer = profile.original_table.to_be_bytes();
-        memory(
-            connection,
-            profile,
-            profile.pointer_address,
-            &mut pointer,
-            true,
-        )?;
-        ensure!(
-            read(connection, profile, profile.pointer_address, 4)? == pointer,
-            "hook detach failed"
-        );
+        let pointer_already_stock =
+            read(connection, profile, profile.pointer_address, 4).is_ok_and(|cur| cur == pointer);
+        if !pointer_already_stock {
+            tracing::debug!(
+                target: "freemkv::disc",
+                phase = "renesas_cleanup_step",
+                step = "restore_rb_pointer",
+                address = format_args!("{:#x}", profile.pointer_address),
+                len = 4,
+                "restoring READ BUFFER callback pointer"
+            );
+            memory(
+                connection,
+                profile,
+                profile.pointer_address,
+                &mut pointer,
+                true,
+            )?;
+            ensure!(
+                read(connection, profile, profile.pointer_address, 4)? == pointer,
+                "hook detach failed"
+            );
+        }
         let mut vid_original = p.sites.vid.table.to_be_bytes();
-        memory(
-            connection,
-            profile,
-            p.sites.vid.slot,
-            &mut vid_original,
-            true,
-        )?;
-        ensure!(
-            read(connection, profile, p.sites.vid.slot, 4)? == vid_original,
-            "VID hook detach failed"
-        );
+        if read(connection, profile, p.sites.vid.slot, 4)? != vid_original {
+            tracing::debug!(
+                target: "freemkv::disc",
+                phase = "renesas_cleanup_step",
+                step = "restore_vid_pointer",
+                address = format_args!("{:#x}", p.sites.vid.slot),
+                len = 4,
+                "restoring VID callback pointer"
+            );
+            memory(
+                connection,
+                profile,
+                p.sites.vid.slot,
+                &mut vid_original,
+                true,
+            )?;
+            ensure!(
+                read(connection, profile, p.sites.vid.slot, 4)? == vid_original,
+                "VID hook detach failed"
+            );
+        }
         ensure!(
             read(connection, profile, profile.write_pointer_address, 4)?
                 == profile.write_original_table.to_be_bytes(),
@@ -867,22 +1038,38 @@ mod hook {
         guards(connection, profile)?;
         restore_policy(connection, p)?;
         let mut original = p.original.clone();
-        memory(
+        if read(
             connection,
             profile,
             p.allocation.start(),
-            &mut original,
-            true,
-        )?;
-        ensure!(
-            read(
+            original.len() as u32,
+        )? != original
+        {
+            tracing::debug!(
+                target: "freemkv::disc",
+                phase = "renesas_cleanup_step",
+                step = "restore_allocation",
+                address = format_args!("{:#x}", p.allocation.start()),
+                len = original.len(),
+                "restoring original SDRAM bytes"
+            );
+            memory(
                 connection,
                 profile,
                 p.allocation.start(),
-                original.len() as u32
-            )? == original,
-            "allocation restore failed"
-        );
+                &mut original,
+                true,
+            )?;
+            ensure!(
+                read(
+                    connection,
+                    profile,
+                    p.allocation.start(),
+                    original.len() as u32
+                )? == original,
+                "allocation restore failed"
+            );
+        }
         Ok(())
     }
     pub(super) fn preparation_error(e: anyhow::Error, existing: bool) -> crate::UnlockError {
@@ -950,6 +1137,15 @@ mod hook {
     }
     pub(super) fn stage(connection: &mut dyn ScsiTransport, p: &Prepared) -> Result<()> {
         let mut payload = p.payload.clone();
+        tracing::debug!(
+            target: "freemkv::disc",
+            phase = "renesas_stage_step",
+            step = "payload_write",
+            selector = "0x93",
+            address = format_args!("{:#x}", p.allocation.start()),
+            len = payload.len(),
+            "staging Renesas payload to SDRAM"
+        );
         memory(
             connection,
             &p.profile,
@@ -957,6 +1153,15 @@ mod hook {
             &mut payload,
             true,
         )?;
+        tracing::debug!(
+            target: "freemkv::disc",
+            phase = "renesas_stage_step",
+            step = "payload_verify",
+            selector = "0x93",
+            address = format_args!("{:#x}", p.allocation.start()),
+            len = payload.len(),
+            "verifying Renesas payload readback"
+        );
         ensure!(
             read(
                 connection,
@@ -967,6 +1172,15 @@ mod hook {
             "payload verification failed"
         );
         let mut vid_pointer = p.vid_installed_pointer.clone();
+        tracing::debug!(
+            target: "freemkv::disc",
+            phase = "renesas_stage_step",
+            step = "vid_pointer_write",
+            selector = "0xb0",
+            address = format_args!("{:#x}", p.sites.vid.slot),
+            len = vid_pointer.len(),
+            "staging Renesas VID callback pointer"
+        );
         memory(
             connection,
             &p.profile,
@@ -979,6 +1193,15 @@ mod hook {
             "VID installation verification failed"
         );
         let mut pointer = p.installed_pointer.clone();
+        tracing::debug!(
+            target: "freemkv::disc",
+            phase = "renesas_stage_step",
+            step = "rb_pointer_write",
+            selector = "0xb0",
+            address = format_args!("{:#x}", p.profile.pointer_address),
+            len = pointer.len(),
+            "staging Renesas READ BUFFER callback pointer"
+        );
         memory(
             connection,
             &p.profile,
@@ -989,6 +1212,13 @@ mod hook {
         ensure!(
             read(connection, &p.profile, p.profile.pointer_address, 4)? == pointer,
             "installation verification failed"
+        );
+        tracing::debug!(
+            target: "freemkv::disc",
+            phase = "renesas_stage_complete",
+            allocation = format_args!("{:#x}", p.allocation.start()),
+            len = payload.len(),
+            "Renesas hook staged and verified"
         );
         Ok(())
     }
@@ -3103,6 +3333,14 @@ mod hook {
                 addend: vid_data as u32,
                 controller_relative: false,
             });
+            // Pad before the trailing security table so total payload length is a
+            // 512-byte sector multiple (friendlier to USB-SATA bridges on 0x3B 02 93
+            // Data-Out transfers) while keeping Sites::policy_table at the exact tail.
+            let total_unpadded = bytes.len() + security_table.len();
+            let rem = total_unpadded % 512;
+            if rem != 0 {
+                bytes.resize(bytes.len() + (512 - rem), 0);
+            }
             let policy = bytes.len();
             let vid_policy =
                 h8_asm::image::find(&vid_code, h8_asm::image::Needle::Word(0x00999990), 0)

@@ -117,6 +117,12 @@ fn execute_with_wait<const N: usize>(
         &security_table,
     )
     .unwrap();
+    assert_eq!(
+        t.bytes.len() % 512,
+        0,
+        "payload length {} must be a 512-byte multiple for USB-SATA bridge compatibility",
+        t.bytes.len()
+    );
     let mut b = t.bytes.clone();
     for f in &t.relocations {
         let addr = ORIGIN + f.addend - if f.controller_relative { 0xa00000 } else { 0 };

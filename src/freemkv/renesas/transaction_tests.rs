@@ -678,3 +678,65 @@ fn a_dead_bus_command_error_names_the_transport_failure() {
     });
     assert_eq!(e.to_string(), "Renesas transport failed");
 }
+
+#[test]
+fn decoded_controller_refs_excludes_real_instructions_and_ignores_cross_insn_false_positives() {
+    let mut image = Vec::new();
+    // False positive #1: MOV.L ER0,@(160:16,ER2) (01006fa000a0) + MOV.B #1,R0L (f801)
+    // Straddles 0x00a0f801 across two unrelated instructions.
+    image.extend_from_slice(&[0x01, 0x00, 0x6f, 0xa0, 0x00, 0xa0, 0xf8, 0x01]);
+    // False positive #2: BNE $+164:16 (586000a0) + MOV.B #9,R0L (f809)
+    // Straddles 0x00a0f809 across two unrelated instructions.
+    image.extend_from_slice(&[0x58, 0x60, 0x00, 0xa0, 0xf8, 0x09]);
+    // Real #1: MOV.L #0x00a01200:32, ER0
+    image.extend_from_slice(&[0x7a, 0x00, 0x00, 0xa0, 0x12, 0x00]);
+    // Real #2: MOV.B @0x00a01304:32, R0L
+    image.extend_from_slice(&[0x6a, 0x28, 0x00, 0xa0, 0x13, 0x04]);
+    // Real #3: MOV.L @0x00a01408:32, ER1
+    image.extend_from_slice(&[0x01, 0x00, 0x6b, 0x21, 0x00, 0xa0, 0x14, 0x08]);
+
+    let refs = decoded_controller_refs(&image, 0xa00000);
+    let starts: Vec<u32> = refs.iter().map(|r| r.start()).collect();
+    assert_eq!(starts, vec![0xa01200, 0xa01304, 0xa01408]);
+}
+
+#[test]
+fn cleanup_skips_writes_when_drive_is_already_stock() {
+    // Simulates a drive that reset back to stock after a Write #1 transport fault:
+    // cleanup() reads stock slots and issues zero WRITE BUFFER commands.
+    struct ReadOnlyStockDrive {
+        inner: Drive,
+        writes: usize,
+    }
+    impl ScsiTransport for ReadOnlyStockDrive {
+        fn execute(
+            &mut self,
+            cdb: &[u8],
+            direction: DataDirection,
+            data: &mut [u8],
+            timeout_ms: u32,
+        ) -> crate::scsi::Result<ScsiResult> {
+            if direction == DataDirection::ToDevice {
+                self.writes += 1;
+            }
+            self.inner.execute(cdb, direction, data, timeout_ms)
+        }
+        fn begin_critical(&mut self) -> crate::scsi::Result<()> {
+            self.inner.begin_critical()
+        }
+        fn end_critical(&mut self) {
+            self.inner.end_critical()
+        }
+    }
+    let (mut d, p) = fixture();
+    d.critical = true;
+    let mut stock = ReadOnlyStockDrive {
+        inner: d,
+        writes: 0,
+    };
+    cleanup(&mut stock, &p).expect("cleanup on stock drive must succeed");
+    assert_eq!(
+        stock.writes, 0,
+        "cleanup must not send WRITE BUFFER when all slots already match stock"
+    );
+}
