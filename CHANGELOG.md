@@ -2,12 +2,9 @@
 
 ## [1.8.12] — UNRELEASED
 
-### Changed
-
-- Aligned the component version with the freemkv 1.8.12 release. No behavioral changes.
-
 ### Fixed
 
+- Hardened Pioneer Renesas runtime unlock staging and recovery: assembled payloads are now padded to a 512-byte multiple for USB-SATA bridge compatibility, `prepare()` reuses the loaded Normal image instead of reading it twice, placement excludes controller-RAM addresses referenced by decoded 32-bit H8S instructions and probes liveness between stability reads, `cleanup()` skips redundant writes when slots are already stock, and per-step debug telemetry logs each staging/cleanup phase.
 - The locked serde_json is 1.0.157, for RUSTSEC-2026-0649, -0650 and -0659.
 
 ## [1.8.11] — 2026-11-21

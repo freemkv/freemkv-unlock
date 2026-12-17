@@ -915,12 +915,13 @@ mod hook {
         )?;
         // Issue an intervening read-only vendor identity command so the second
         // read proves the target SDRAM stayed invariant across real drive work.
-        let _ = generic_cdb(
+        let probe = generic_cdb(
             connection,
             &pioneer_optical::cdb::vendor_identity(),
             DataDirection::FromDevice,
             vec![0; pioneer_optical::IDENTITY_LEN],
         )?;
+        ensure!(probe.status == 0, "intervening identity probe rejected");
         ensure!(
             read(
                 connection,
@@ -1172,11 +1173,14 @@ mod hook {
             "payload verification failed"
         );
         let mut vid_pointer = p.vid_installed_pointer.clone();
+        let vid_selector = address(&p.profile, p.sites.vid.slot, 4)
+            .map(|(s, _)| s)
+            .unwrap_or(0);
         tracing::debug!(
             target: "freemkv::disc",
             phase = "renesas_stage_step",
             step = "vid_pointer_write",
-            selector = "0xb0",
+            selector = format_args!("{vid_selector:#x}"),
             address = format_args!("{:#x}", p.sites.vid.slot),
             len = vid_pointer.len(),
             "staging Renesas VID callback pointer"
