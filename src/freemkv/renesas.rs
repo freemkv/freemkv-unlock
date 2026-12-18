@@ -790,6 +790,309 @@ mod hook {
         }
     }
 
+    /// 512-byte sector-sized low-RAM window for `0x3B 02 B0` read-modify-write pointer
+    /// updates, avoiding non-512-byte `WRITE BUFFER` Data-Out transfers that wedge
+    /// USB-SATA bridge Bulk-Out / SATA DMA state machines.
+    const LOW_RAM_RMW_LEN: usize = 512;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct LowRamWindow {
+        start: u32,
+        baseline: Vec<u8>,
+    }
+
+    impl LowRamWindow {
+        fn contains_slot(&self, slot: u32) -> bool {
+            slot >= self.start
+                && slot
+                    .checked_add(4)
+                    .is_some_and(|end| end <= self.start + self.baseline.len() as u32)
+        }
+    }
+
+    struct LowRamScan {
+        slots: Vec<u32>,
+        preferred_start: Option<u32>,
+        low_bound: u32,
+        high_bound: u32,
+        scan_start: u32,
+        pass1: Vec<u8>,
+        pass1_cdb: [u8; 10],
+    }
+
+    impl LowRamScan {
+        fn begin(
+            connection: &mut dyn ScsiTransport,
+            profile: &Profile,
+            slots: &[u32],
+            preferred_start: Option<u32>,
+        ) -> Result<Option<Self>> {
+            if slots.is_empty()
+                || !slots
+                    .iter()
+                    .all(|&s| s >= 2 && s.is_multiple_of(2) && writable_ram(s, 4))
+            {
+                return Ok(None);
+            }
+            let min_slot = *slots.iter().min().unwrap();
+            let max_end = *slots.iter().max().unwrap() + 4;
+            let win_len = LOW_RAM_RMW_LEN as u32;
+            if max_end - min_slot > win_len {
+                return Ok(None);
+            }
+            let mut low_bound = max_end.saturating_sub(win_len).max(2);
+            if !low_bound.is_multiple_of(2) {
+                low_bound += 1;
+            }
+            let high_bound = min_slot.min(0x8000 - win_len) & !1;
+            if low_bound > high_bound {
+                return Ok(None);
+            }
+            let scan_start = low_bound;
+            let scan_end = high_bound + win_len;
+            let scan_len = scan_end - scan_start;
+            let pass1_cdb = pioneer_optical::cdb::read_memory(scan_start, scan_len);
+            let pass1 = read(connection, profile, scan_start, scan_len)?;
+            Ok(Some(Self {
+                slots: slots.to_vec(),
+                preferred_start,
+                low_bound,
+                high_bound,
+                scan_start,
+                pass1,
+                pass1_cdb,
+            }))
+        }
+
+        fn finish(
+            self,
+            connection: &mut dyn ScsiTransport,
+            profile: &Profile,
+            excluded_ranges: &[Range],
+        ) -> Result<Option<LowRamWindow>> {
+            let scan_len = self.pass1.len() as u32;
+            // Split Pass 2 into two reads so the active CDB buffer's length/offset
+            // bytes are guaranteed to differ from Pass 1's single read CDB.
+            let half = ((scan_len / 2) & !1).max(2);
+            let pass2 = if half < scan_len {
+                let mut buf = read(connection, profile, self.scan_start, half)?;
+                buf.extend(read(
+                    connection,
+                    profile,
+                    self.scan_start + half,
+                    scan_len - half,
+                )?);
+                buf
+            } else {
+                read(connection, profile, self.scan_start, scan_len)?
+            };
+            Ok(select_low_ram_window(
+                &self.slots,
+                self.preferred_start,
+                self.low_bound,
+                self.high_bound,
+                self.scan_start,
+                &self.pass1,
+                &pass2,
+                &self.pass1_cdb,
+                excluded_ranges,
+            ))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_low_ram_window(
+        slots: &[u32],
+        preferred_start: Option<u32>,
+        low_bound: u32,
+        high_bound: u32,
+        scan_start: u32,
+        pass1: &[u8],
+        pass2: &[u8],
+        pass1_cdb: &[u8; 10],
+        excluded_ranges: &[Range],
+    ) -> Option<LowRamWindow> {
+        let len = pass1.len();
+        if pass2.len() != len || len < LOW_RAM_RMW_LEN {
+            return None;
+        }
+        let mut excluded = vec![false; len];
+        // 1. Any byte that mutated between Pass 1 and Pass 2 is live runtime state.
+        for i in 0..len {
+            if pass1[i] != pass2[i] {
+                excluded[i] = true;
+            }
+        }
+        // 2. Exclude any active CDB + command-state struct ([cdb-4 .. cdb+24)) and
+        //    fixed-format SCSI sense buffer ([sense-6 .. sense+32)) in either snapshot.
+        for buf in [pass1, pass2] {
+            for p in 0..len.saturating_sub(9) {
+                let is_cdb = (buf[p..p + 9] == pass1_cdb[..9])
+                    || (buf[p] == 0x3c
+                        && buf[p + 1] == 0x02
+                        && buf[p + 2] == 0xb0
+                        && buf[p + 9] == 0x00);
+                if is_cdb {
+                    for slot in &mut excluded[p.saturating_sub(4)..(p + 24).min(len)] {
+                        *slot = true;
+                    }
+                }
+            }
+            for p in 0..len.saturating_sub(7) {
+                if matches!(buf[p], 0x70 | 0x71)
+                    && buf[p + 1] == 0x00
+                    && matches!(buf[p + 7], 0x0a | 0x0e | 0x12)
+                {
+                    for slot in &mut excluded[p.saturating_sub(6)..(p + 32).min(len)] {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+        // 3. Exclude known mutable firmware sites unless they are an explicitly targeted slot.
+        let scan_end = scan_start + len as u32;
+        for r in excluded_ranges {
+            let overlaps_target = slots.iter().any(|&s| r.start() < s + 4 && r.end() > s);
+            if overlaps_target {
+                continue;
+            }
+            let start = r.start().max(scan_start);
+            let end = r.end().min(scan_end);
+            if start < end {
+                let a = (start - scan_start) as usize;
+                let b = (end - scan_start) as usize;
+                excluded[a..b].fill(true);
+            }
+        }
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        struct WindowScore {
+            has_margin: bool,
+            min_margin: usize,
+            neg_dist: std::cmp::Reverse<u32>,
+            align16: bool,
+            align4: bool,
+        }
+        let mut best: Option<(WindowScore, u32)> = None;
+        let mut w = low_bound;
+        while w <= high_bound {
+            let off = (w - scan_start) as usize;
+            if !excluded[off..off + LOW_RAM_RMW_LEN].iter().any(|&x| x) {
+                let mut left_margin = 0usize;
+                while left_margin < 16 && off > left_margin && !excluded[off - 1 - left_margin] {
+                    left_margin += 1;
+                }
+                let mut right_margin = 0usize;
+                while right_margin < 16
+                    && off + LOW_RAM_RMW_LEN + right_margin < len
+                    && !excluded[off + LOW_RAM_RMW_LEN + right_margin]
+                {
+                    right_margin += 1;
+                }
+                let min_margin = left_margin.min(right_margin);
+                let dist = preferred_start.map_or(0, |pref| w.abs_diff(pref));
+                let score = WindowScore {
+                    has_margin: min_margin >= 4,
+                    min_margin,
+                    neg_dist: std::cmp::Reverse(dist),
+                    align16: w.is_multiple_of(16),
+                    align4: w.is_multiple_of(4),
+                };
+                if best.is_none_or(|(ref best_score, _)| score > *best_score) {
+                    best = Some((score, w));
+                }
+            }
+            w += 2;
+        }
+        best.map(|(_, w)| {
+            let off = (w - scan_start) as usize;
+            LowRamWindow {
+                start: w,
+                baseline: pass2[off..off + LOW_RAM_RMW_LEN].to_vec(),
+            }
+        })
+    }
+
+    fn low_ram_mutable_ranges(profile: &Profile, sites: &operations::Sites) -> Result<Vec<Range>> {
+        let mut ranges = Vec::new();
+        for (at, length) in [
+            (profile.pointer_address, 4),
+            (sites.vid.slot, 4),
+            (sites.security_slot, 4),
+            (sites.acquisition.cpu_address, 4),
+            (sites.reset.cpu_address, 4),
+            (sites.loaded, 1),
+            (sites.checked, 1),
+            (sites.result, 1),
+            (sites.read_engine_state, 1),
+            (sites.buffers[0], 16),
+            (sites.buffers[1], 16),
+        ] {
+            if at > 0 && at.checked_add(length).is_some_and(|e| e <= 0x8000) {
+                ranges.push(Range::new(at, length)?);
+            }
+        }
+        Ok(ranges)
+    }
+
+    /// Write 4 big-endian bytes to `slot` in low CPU RAM.
+    ///
+    /// When a verified 512-byte static `window` is provided, reads the live 512-byte
+    /// window, checks `expected_live` if supplied, patches only the 4 target bytes,
+    /// writes all 512 bytes via `0x3B 02 B0`, and returns the written 512-byte buffer
+    /// (or `None` when using the 4-byte fallback path).
+    #[allow(clippy::too_many_arguments)]
+    fn write_low_ram_u32(
+        connection: &mut dyn ScsiTransport,
+        profile: &Profile,
+        window: Option<&LowRamWindow>,
+        expected_live: Option<&[u8]>,
+        slot: u32,
+        value: &[u8; 4],
+        step: &str,
+        allow_cached_baseline_on_read_err: bool,
+    ) -> Result<Option<(u32, Vec<u8>)>> {
+        if let Some(win) = window {
+            ensure!(
+                win.contains_slot(slot),
+                "low-RAM RMW window {:#x}..{:#x} does not contain slot {:#x}",
+                win.start,
+                win.start + win.baseline.len() as u32,
+                slot
+            );
+            let offset = (slot - win.start) as usize;
+            let mut block = match read(connection, profile, win.start, win.baseline.len() as u32) {
+                Ok(live) => {
+                    if let Some(expected) = expected_live {
+                        ensure!(
+                            live == expected,
+                            "low-RAM RMW window {:#x} changed before {step}",
+                            win.start
+                        );
+                    }
+                    live
+                }
+                Err(_) if allow_cached_baseline_on_read_err => win.baseline.clone(),
+                Err(e) => return Err(e),
+            };
+            block[offset..offset + 4].copy_from_slice(value);
+            tracing::debug!(
+                target: "freemkv::disc",
+                phase = "renesas_stage_step",
+                step,
+                selector = "0xb0",
+                address = format_args!("{:#x}", slot),
+                window_start = format_args!("{:#x}", win.start),
+                len = block.len(),
+                "writing 512-byte low-RAM RMW window with 4-byte slot patch"
+            );
+            memory(connection, profile, win.start, &mut block, true)?;
+            return Ok(Some((win.start, block)));
+        }
+        let mut bytes = *value;
+        memory(connection, profile, slot, &mut bytes, true)?;
+        Ok(None)
+    }
+
     pub(super) struct Prepared {
         #[cfg(test)]
         operation: operations::Operation,
@@ -800,6 +1103,9 @@ mod hook {
         payload: Vec<u8>,
         installed_pointer: Vec<u8>,
         vid_installed_pointer: Vec<u8>,
+        pointer_window: Option<LowRamWindow>,
+        vid_window: Option<LowRamWindow>,
+        security_window: Option<LowRamWindow>,
     }
     pub(super) fn prepare(
         connection: &mut dyn ScsiTransport,
@@ -913,8 +1219,36 @@ mod hook {
             space.cpu.start(),
             payload.len() as u32,
         )?;
+        // Snapshot candidate 512-byte low-RAM RMW windows before the intervening
+        // identity probe so Pass 2 proves every neighboring byte stayed invariant.
+        let preferred_ptr = Some(profile.pointer_address.saturating_sub(0x40));
+        let shared_pointer_scan = LowRamScan::begin(
+            connection,
+            &profile,
+            &[profile.pointer_address, sites.vid.slot],
+            preferred_ptr,
+        )?;
+        let separate_scans = if shared_pointer_scan.is_none() {
+            Some((
+                LowRamScan::begin(
+                    connection,
+                    &profile,
+                    &[profile.pointer_address],
+                    preferred_ptr,
+                )?,
+                LowRamScan::begin(connection, &profile, &[sites.vid.slot], None)?,
+            ))
+        } else {
+            None
+        };
+        let security_scan = LowRamScan::begin(
+            connection,
+            &profile,
+            &[sites.security_slot],
+            Some(sites.security_slot),
+        )?;
         // Issue an intervening read-only vendor identity command so the second
-        // read proves the target SDRAM stayed invariant across real drive work.
+        // read proves both SDRAM and low-RAM windows stayed invariant across real drive work.
         let probe = generic_cdb(
             connection,
             &pioneer_optical::cdb::vendor_identity(),
@@ -930,6 +1264,39 @@ mod hook {
                 payload.len() as u32
             )? == original,
             "allocation not stable"
+        );
+        let excluded_ranges = low_ram_mutable_ranges(&profile, &sites)?;
+        let (pointer_window, vid_window) = match shared_pointer_scan {
+            Some(scan) => {
+                let win = scan.finish(connection, &profile, &excluded_ranges)?;
+                (win.clone(), win)
+            }
+            None => {
+                let (p_scan, v_scan) = separate_scans.unwrap();
+                (
+                    p_scan
+                        .map(|s| s.finish(connection, &profile, &excluded_ranges))
+                        .transpose()?
+                        .flatten(),
+                    v_scan
+                        .map(|s| s.finish(connection, &profile, &excluded_ranges))
+                        .transpose()?
+                        .flatten(),
+                )
+            }
+        };
+        let security_window = security_scan
+            .map(|s| s.finish(connection, &profile, &excluded_ranges))
+            .transpose()?
+            .flatten();
+        tracing::debug!(
+            target: "freemkv::disc",
+            phase = "renesas_low_ram_windows",
+            pointer_window = ?pointer_window.as_ref().map(|w| format!("{:#x}", w.start)),
+            vid_window = ?vid_window.as_ref().map(|w| format!("{:#x}", w.start)),
+            security_window = ?security_window.as_ref().map(|w| format!("{:#x}", w.start)),
+            rmw_len = LOW_RAM_RMW_LEN,
+            "Pioneer Renesas low-RAM 512-byte RMW windows selected"
         );
         if existing {
             ensure!(
@@ -959,6 +1326,9 @@ mod hook {
                 .to_be_bytes()
                 .to_vec(),
             vid_installed_pointer,
+            pointer_window,
+            vid_window,
+            security_window,
         })
     }
     pub(super) fn verify_state(connection: &mut dyn ScsiTransport, p: &Prepared) -> Result<()> {
@@ -984,7 +1354,7 @@ mod hook {
         // Always detach first, even after an uncertain/partial activation-pointer write.
         // Check live value when readable so a drive that already reset back to stock (or
         // failed before pointer writes) avoids unnecessary WRITE BUFFER commands.
-        let mut pointer = profile.original_table.to_be_bytes();
+        let pointer = profile.original_table.to_be_bytes();
         let pointer_already_stock =
             read(connection, profile, profile.pointer_address, 4).is_ok_and(|cur| cur == pointer);
         if !pointer_already_stock {
@@ -993,14 +1363,17 @@ mod hook {
                 phase = "renesas_cleanup_step",
                 step = "restore_rb_pointer",
                 address = format_args!("{:#x}", profile.pointer_address),
-                len = 4,
+                len = p.pointer_window.as_ref().map_or(4, |w| w.baseline.len()),
                 "restoring READ BUFFER callback pointer"
             );
-            memory(
+            write_low_ram_u32(
                 connection,
                 profile,
+                p.pointer_window.as_ref(),
+                None,
                 profile.pointer_address,
-                &mut pointer,
+                &pointer,
+                "restore_rb_pointer",
                 true,
             )?;
             ensure!(
@@ -1008,22 +1381,25 @@ mod hook {
                 "hook detach failed"
             );
         }
-        let mut vid_original = p.sites.vid.table.to_be_bytes();
+        let vid_original = p.sites.vid.table.to_be_bytes();
         if read(connection, profile, p.sites.vid.slot, 4)? != vid_original {
             tracing::debug!(
                 target: "freemkv::disc",
                 phase = "renesas_cleanup_step",
                 step = "restore_vid_pointer",
                 address = format_args!("{:#x}", p.sites.vid.slot),
-                len = 4,
+                len = p.vid_window.as_ref().map_or(4, |w| w.baseline.len()),
                 "restoring VID callback pointer"
             );
-            memory(
+            write_low_ram_u32(
                 connection,
                 profile,
+                p.vid_window.as_ref(),
+                None,
                 p.sites.vid.slot,
-                &mut vid_original,
-                true,
+                &vid_original,
+                "restore_vid_pointer",
+                false,
             )?;
             ensure!(
                 read(connection, profile, p.sites.vid.slot, 4)? == vid_original,
@@ -1134,6 +1510,20 @@ mod hook {
             )? == p.original,
             "allocation changed"
         );
+        if let Some(win) = &p.pointer_window {
+            ensure!(
+                read(connection, &p.profile, win.start, win.baseline.len() as u32)? == win.baseline,
+                "pointer low-RAM RMW window changed"
+            );
+        }
+        if let Some(win) = &p.vid_window
+            && p.pointer_window.as_ref().map(|w| w.start) != Some(win.start)
+        {
+            ensure!(
+                read(connection, &p.profile, win.start, win.baseline.len() as u32)? == win.baseline,
+                "VID low-RAM RMW window changed"
+            );
+        }
         Ok(())
     }
     pub(super) fn stage(connection: &mut dyn ScsiTransport, p: &Prepared) -> Result<()> {
@@ -1172,7 +1562,11 @@ mod hook {
             )? == payload,
             "payload verification failed"
         );
-        let mut vid_pointer = p.vid_installed_pointer.clone();
+        let vid_pointer: [u8; 4] = p
+            .vid_installed_pointer
+            .as_slice()
+            .try_into()
+            .context("invalid VID pointer length")?;
         let vid_selector = address(&p.profile, p.sites.vid.slot, 4)
             .map(|(s, _)| s)
             .unwrap_or(0);
@@ -1182,41 +1576,72 @@ mod hook {
             step = "vid_pointer_write",
             selector = format_args!("{vid_selector:#x}"),
             address = format_args!("{:#x}", p.sites.vid.slot),
-            len = vid_pointer.len(),
+            len = p.vid_window.as_ref().map_or(4, |w| w.baseline.len()),
             "staging Renesas VID callback pointer"
         );
-        memory(
+        let vid_expected = p.vid_window.as_ref().map(|w| w.baseline.as_slice());
+        if let Some((win_start, written)) = write_low_ram_u32(
             connection,
             &p.profile,
+            p.vid_window.as_ref(),
+            vid_expected,
             p.sites.vid.slot,
-            &mut vid_pointer,
-            true,
-        )?;
-        ensure!(
-            read(connection, &p.profile, p.sites.vid.slot, 4)? == vid_pointer,
-            "VID installation verification failed"
-        );
-        let mut pointer = p.installed_pointer.clone();
+            &vid_pointer,
+            "vid_pointer_write",
+            false,
+        )? {
+            ensure!(
+                read(connection, &p.profile, win_start, written.len() as u32)? == written,
+                "VID installation verification failed"
+            );
+        } else {
+            ensure!(
+                read(connection, &p.profile, p.sites.vid.slot, 4)? == vid_pointer,
+                "VID installation verification failed"
+            );
+        }
+        let pointer: [u8; 4] = p
+            .installed_pointer
+            .as_slice()
+            .try_into()
+            .context("invalid READ BUFFER pointer length")?;
+        let rb_expected = p.pointer_window.as_ref().map(|win| {
+            let mut expected = win.baseline.clone();
+            if win.contains_slot(p.sites.vid.slot) {
+                let off = (p.sites.vid.slot - win.start) as usize;
+                expected[off..off + 4].copy_from_slice(&vid_pointer);
+            }
+            expected
+        });
         tracing::debug!(
             target: "freemkv::disc",
             phase = "renesas_stage_step",
             step = "rb_pointer_write",
             selector = "0xb0",
             address = format_args!("{:#x}", p.profile.pointer_address),
-            len = pointer.len(),
+            len = p.pointer_window.as_ref().map_or(4, |w| w.baseline.len()),
             "staging Renesas READ BUFFER callback pointer"
         );
-        memory(
+        if let Some((win_start, written)) = write_low_ram_u32(
             connection,
             &p.profile,
+            p.pointer_window.as_ref(),
+            rb_expected.as_deref(),
             p.profile.pointer_address,
-            &mut pointer,
-            true,
-        )?;
-        ensure!(
-            read(connection, &p.profile, p.profile.pointer_address, 4)? == pointer,
-            "installation verification failed"
-        );
+            &pointer,
+            "rb_pointer_write",
+            false,
+        )? {
+            ensure!(
+                read(connection, &p.profile, win_start, written.len() as u32)? == written,
+                "installation verification failed"
+            );
+        } else {
+            ensure!(
+                read(connection, &p.profile, p.profile.pointer_address, 4)? == pointer,
+                "installation verification failed"
+            );
+        }
         tracing::debug!(
             target: "freemkv::disc",
             phase = "renesas_stage_complete",
@@ -1228,7 +1653,7 @@ mod hook {
     }
     fn restore_policy(connection: &mut dyn ScsiTransport, p: &Prepared) -> Result<()> {
         let current = read(connection, &p.profile, p.sites.security_slot, 4)?;
-        let mut original = p.sites.security_table.to_be_bytes();
+        let original = p.sites.security_table.to_be_bytes();
         let installed = p
             .sites
             .policy_table(p.allocation.start(), p.payload.len())
@@ -1238,12 +1663,15 @@ mod hook {
             "security table ownership changed"
         );
         if current == installed {
-            memory(
+            write_low_ram_u32(
                 connection,
                 &p.profile,
+                p.security_window.as_ref(),
+                None,
                 p.sites.security_slot,
-                &mut original,
-                true,
+                &original,
+                "restore_policy",
+                false,
             )?;
             ensure!(
                 read(connection, &p.profile, p.sites.security_slot, 4)? == original,

@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.8.13] — UNRELEASED
+
+### Fixed
+
+- Pioneer Renesas low-RAM callback pointer writes (`vid_pointer_write`, `rb_pointer_write`, and `cleanup()` pointer/policy restores) now use dynamically discovered, invariance-verified 512-byte read-modify-write windows over `0x3B 02 B0` (excluding active CDB/sense structs and mutable runtime sites, with automatic 4-byte fallback), so USB-SATA bridges that stall on non-512-byte `WRITE BUFFER` Data-Out transfers complete cleanly.
+
 ## [1.8.12] — 2026-12-18
 
 ### Fixed

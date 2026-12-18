@@ -155,6 +155,9 @@ fn fixture() -> (Drive, Prepared) {
         payload: vec![0x55; 1024],
         installed_pointer: 0xa01040u32.to_be_bytes().to_vec(),
         vid_installed_pointer: 0xa01080u32.to_be_bytes().to_vec(),
+        pointer_window: None,
+        vid_window: None,
+        security_window: None,
     };
     let mut d = Drive::default();
     d.put(0xe20, &p.profile.original_table.to_be_bytes());
@@ -315,6 +318,10 @@ fn archived_fresh_backend_recognizes_resident_payload_without_upload() {
         ) -> crate::scsi::Result<ScsiResult> {
             if cdb == pioneer_optical::cdb::knock() {
                 assert_eq!(direction, DataDirection::None);
+            } else if cdb == pioneer_optical::cdb::vendor_identity() {
+                assert_eq!(direction, DataDirection::FromDevice);
+                data.fill(0);
+                data[16..19].copy_from_slice(b"SAT");
             } else {
                 assert_eq!(cdb[1], 2);
                 let offset = u32::from_be_bytes([0, cdb[3], cdb[4], cdb[5]]) as usize;
@@ -328,6 +335,12 @@ fn archived_fresh_backend_recognizes_resident_payload_without_upload() {
                         data.copy_from_slice(&self.bytes[at..at + data.len()])
                     }
                     DataDirection::ToDevice => {
+                        assert!(
+                            data.len().is_multiple_of(512),
+                            "expected 512-byte aligned Data-Out write, got {} bytes at {:#x}",
+                            data.len(),
+                            at
+                        );
                         self.uploads += 1;
                         self.bytes[at..at + data.len()].copy_from_slice(data);
                     }
@@ -739,4 +752,191 @@ fn cleanup_skips_writes_when_drive_is_already_stock() {
         stock.writes, 0,
         "cleanup must not send WRITE BUFFER when all slots already match stock"
     );
+}
+
+#[test]
+fn low_ram_window_excludes_live_cdb_sense_and_mutating_bytes() {
+    struct LiveLowRamDrive {
+        ram: Vec<u8>,
+        tick: u8,
+    }
+    impl ScsiTransport for LiveLowRamDrive {
+        fn execute(
+            &mut self,
+            cdb: &[u8],
+            direction: DataDirection,
+            data: &mut [u8],
+            _: u32,
+        ) -> crate::scsi::Result<ScsiResult> {
+            assert_eq!(direction, DataDirection::FromDevice);
+            // Mirror Pioneer firmware: write active CDB into 0xdc4 and bump a runtime tick at 0xdd0.
+            self.ram[0xdc4..0xdc4 + cdb.len()].copy_from_slice(cdb);
+            self.tick = self.tick.wrapping_add(1);
+            self.ram[0xdd0] = self.tick;
+            let offset = u32::from_be_bytes([0, cdb[3], cdb[4], cdb[5]]) as usize;
+            data.copy_from_slice(&self.ram[offset..offset + data.len()]);
+            Ok(ScsiResult {
+                status: 0,
+                bytes_transferred: data.len(),
+                sense: [0; 32],
+            })
+        }
+    }
+    let (_, mut p) = fixture();
+    p.sites.vid.slot = 0xea4;
+    let mut ram = vec![0u8; 0x2000];
+    // Populate static pattern across [0xddc, 0xfe8) and a SCSI sense header at 0xfee.
+    for (i, b) in ram[0xddc..0xfe8].iter_mut().enumerate() {
+        *b = ((i * 7 + 13) & 0xff) as u8;
+    }
+    ram[0xfee..0xff6].copy_from_slice(&[0x70, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x0e]);
+    let mut drive = LiveLowRamDrive { ram, tick: 0 };
+
+    let scan = LowRamScan::begin(&mut drive, &p.profile, &[0xe20, 0xea4], Some(0xde0))
+        .unwrap()
+        .expect("slots fit in a 512-byte window");
+    let excluded = low_ram_mutable_ranges(&p.profile, &p.sites).unwrap();
+    let win = scan
+        .finish(&mut drive, &p.profile, &excluded)
+        .unwrap()
+        .expect("static 512-byte window between CDB and sense must be discovered");
+    assert_eq!(win.start, 0xde2);
+    assert_eq!(win.baseline.len(), LOW_RAM_RMW_LEN);
+    assert!(win.contains_slot(0xe20));
+    assert!(win.contains_slot(0xea4));
+    // Verify CDB (0xdc4) and sense (0xfee) are strictly outside [win.start, win.start + 512).
+    assert!(win.start >= 0xddc);
+    assert!(win.start + LOW_RAM_RMW_LEN as u32 <= 0xfe8);
+
+    // If a byte between 0xe20 and 0xea4 mutates between Pass 1 and Pass 2, no window
+    // covering both slots can be selected.
+    let scan2 = LowRamScan::begin(&mut drive, &p.profile, &[0xe20, 0xea4], Some(0xde0))
+        .unwrap()
+        .unwrap();
+    drive.ram[0xe50] ^= 0xff;
+    assert!(
+        scan2
+            .finish(&mut drive, &p.profile, &excluded)
+            .unwrap()
+            .is_none(),
+        "mutating byte between target slots must prevent selecting any window"
+    );
+}
+
+#[test]
+fn strict_512_bridge_stages_and_cleans_up_with_512_byte_rmw_writes() {
+    struct Strict512Bridge {
+        inner: Drive,
+        write_lengths: Vec<usize>,
+    }
+    impl ScsiTransport for Strict512Bridge {
+        fn execute(
+            &mut self,
+            cdb: &[u8],
+            direction: DataDirection,
+            data: &mut [u8],
+            timeout_ms: u32,
+        ) -> crate::scsi::Result<ScsiResult> {
+            if direction == DataDirection::ToDevice {
+                self.write_lengths.push(data.len());
+                if !data.len().is_multiple_of(512) {
+                    return Err(fault());
+                }
+            }
+            self.inner.execute(cdb, direction, data, timeout_ms)
+        }
+        fn begin_critical(&mut self) -> crate::scsi::Result<()> {
+            self.inner.begin_critical()
+        }
+        fn end_critical(&mut self) {
+            self.inner.end_critical()
+        }
+        fn pause(&mut self, d: std::time::Duration) -> crate::scsi::Result<()> {
+            self.inner.pause(d)
+        }
+    }
+
+    let (mut d, mut p) = fixture();
+    // Fill [0xde0, 0xfe0) with recognizable non-zero neighbor bytes, keeping slots stock.
+    let mut neighbor = vec![0u8; LOW_RAM_RMW_LEN];
+    for (i, b) in neighbor.iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(31) ^ 0x5a) & 0xff) as u8;
+    }
+    d.put(0xde0, &neighbor);
+    d.put(0xe20, &p.profile.original_table.to_be_bytes());
+    d.put(0xe24, &p.profile.write_original_table.to_be_bytes());
+    d.put(p.sites.vid.slot, &p.sites.vid.table.to_be_bytes());
+    let ptr_baseline = d.get(0xde0, LOW_RAM_RMW_LEN);
+    let ptr_win = LowRamWindow {
+        start: 0xde0,
+        baseline: ptr_baseline.clone(),
+    };
+    let sec_baseline = d.get(operations::SECURITY_SLOT, LOW_RAM_RMW_LEN);
+    let sec_win = LowRamWindow {
+        start: operations::SECURITY_SLOT,
+        baseline: sec_baseline,
+    };
+    p.pointer_window = Some(ptr_win.clone());
+    p.vid_window = Some(ptr_win);
+    p.security_window = Some(sec_win);
+
+    let mut bridge = Strict512Bridge {
+        inner: d,
+        write_lengths: Vec::new(),
+    };
+    assert_eq!(finish(&mut bridge, &p).unwrap(), vec![0; 64]);
+    assert!(
+        !bridge.write_lengths.is_empty()
+            && bridge.write_lengths.iter().all(|&n| n.is_multiple_of(512)),
+        "every 0x3B Data-Out write must be a 512-byte multiple, got {:?}",
+        bridge.write_lengths
+    );
+    restored(&bridge.inner, &p);
+    assert_eq!(
+        bridge.inner.get(0xde0, LOW_RAM_RMW_LEN),
+        ptr_baseline,
+        "all 512 bytes of the low-RAM window must return to exact baseline"
+    );
+}
+
+#[test]
+fn rmw_window_aborts_stage_if_neighbor_byte_drifts_before_write() {
+    let (mut d, mut p) = fixture();
+    d.critical = true;
+    let baseline = d.get(0xde0, LOW_RAM_RMW_LEN);
+    let win = LowRamWindow {
+        start: 0xde0,
+        baseline,
+    };
+    p.pointer_window = Some(win.clone());
+    p.vid_window = Some(win);
+    // Mutate an unrelated neighbor byte inside [0xde0, 0xfe0) before staging.
+    d.put(0xf00, &[0xfe]);
+    assert!(stage(&mut d, &p).is_err());
+    assert_eq!(d.get(p.sites.vid.slot, 4), p.sites.vid.table.to_be_bytes());
+    assert_eq!(
+        d.get(p.profile.pointer_address, 4),
+        p.profile.original_table.to_be_bytes()
+    );
+    assert_eq!(d.get(0xf00, 1), vec![0xfe]);
+}
+
+#[test]
+fn rmw_partial_pointer_write_detaches_using_cached_baseline_when_read_broken() {
+    let (mut d, mut p) = fixture();
+    d.critical = true;
+    let baseline = d.get(0xde0, LOW_RAM_RMW_LEN);
+    let win = LowRamWindow {
+        start: 0xde0,
+        baseline: baseline.clone(),
+    };
+    p.pointer_window = Some(win.clone());
+    p.vid_window = Some(win);
+    // Simulate a partial rb_pointer_write that corrupted 0xe20 so READ BUFFER fails.
+    d.put(0xe20, &[0xde, 0xad]);
+    assert!(read(&mut d, &p.profile, 0xe20, 4).is_err());
+    // cleanup() must still detach via 512-byte WRITE BUFFER using cached baseline.
+    cleanup(&mut d, &p).expect("cleanup must restore corrupted pointer via cached 512-byte baseline");
+    assert_eq!(d.get(0xde0, LOW_RAM_RMW_LEN), baseline);
+    assert_eq!(d.get(0xe20, 4), p.profile.original_table.to_be_bytes());
 }
