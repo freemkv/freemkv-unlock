@@ -546,10 +546,12 @@ fn allocation_profile_rejects_unproven_and_out_of_map_memory() {
     let invalid: Vec<Profile> = vec![
         Profile { ownership_evidence: " \n".into(), ..valid.clone() },
         Profile { write_path_evidence: String::new(), ..valid.clone() },
-        Profile { normal_length: 0x10ff, ..valid.clone() },
+        // Tables moved inside the short image, so only the size check can refuse it.
+        Profile { normal_length: 0x10ff, original_table: 0x410000, write_original_table: 0x410100, ..valid.clone() },
         Profile { normal_length: 0x400001, ..valid.clone() },
         Profile { normal_address: u32::MAX - 8, ..valid.clone() },
-        Profile { controller_cpu_base: 0xb00000, ..valid.clone() },
+        // The window moves with the base, so only the alias check can refuse it.
+        Profile { controller_cpu_base: 0xb00000, reserved_windows: vec![Range::new(0xb01000, 4096).unwrap()], ..valid.clone() },
         Profile { pointer_address: 3, ..valid.clone() },
         Profile { pointer_address: 0x8000, ..valid.clone() },
         Profile { table_length: 39, ..valid.clone() },
@@ -615,15 +617,21 @@ fn normal_image_reader_checks_header_length_and_chunked_contents() {
         pioneer_optical::cdb::read_memory(0x411000, 0x100).to_vec(),
         "the second chunk is read at base + bytes already read"
     );
-    for header in [vec![0; 256], image[..255].to_vec()] {
+    // A bad header must be refused before any body read, so count the commands: a
+    // header-only mock would fail a later body read and hide a missing check.
+    let mut wrong_magic = image[..256].to_vec();
+    wrong_magic[0] = b'X';
+    for header in [wrong_magic, image[..255].to_vec()] {
         let mut drive = MockTransport::always(Reply::good(header));
         assert!(discovery::load_normal(&mut drive).is_err());
+        assert_eq!(drive.calls(), 1);
     }
     for size in [0, 0x10ff, 0x3f0001, u32::MAX] {
         let mut header = image[..256].to_vec();
         header[20..24].copy_from_slice(&size.to_be_bytes());
         let mut drive = MockTransport::always(Reply::good(header));
-        assert!(discovery::load_normal(&mut drive).is_err());
+        assert!(discovery::load_normal(&mut drive).is_err(), "size {size:#x}");
+        assert_eq!(drive.calls(), 1, "size {size:#x}");
     }
 }
 
@@ -939,4 +947,370 @@ fn rmw_partial_pointer_write_detaches_using_cached_baseline_when_read_broken() {
     cleanup(&mut d, &p).expect("cleanup must restore corrupted pointer via cached 512-byte baseline");
     assert_eq!(d.get(0xde0, LOW_RAM_RMW_LEN), baseline);
     assert_eq!(d.get(0xe20, 4), p.profile.original_table.to_be_bytes());
+}
+
+/// One 512-byte window at 0xde0 holding both callback slots, as `prepare` snapshots it.
+fn shared_window(d: &Drive) -> LowRamWindow {
+    LowRamWindow {
+        start: 0xde0,
+        baseline: d.get(0xde0, LOW_RAM_RMW_LEN),
+    }
+}
+
+#[test]
+fn resident_hook_is_not_declined_when_a_window_neighbour_changes() {
+    use crate::freemkv::Backend as _;
+    let (mut d, mut p) = fixture();
+    d.critical = true;
+    stage(&mut d, &p).unwrap();
+    p.original = p.payload.clone();
+    p.pointer_window = Some(shared_window(&d));
+    p.vid_window = p.pointer_window.clone();
+    d.put(0xf00, &[0xfe]);
+    let mut backend = crate::freemkv::renesas::Backend {
+        prepared: Some(p),
+        existing: true,
+        touched: false,
+    };
+    // Nothing is written for a resident hook, so live neighbours do not matter.
+    backend.install(&mut d, true).unwrap();
+}
+
+#[test]
+fn cleanup_restores_vid_hook_when_the_first_slot_read_fails() {
+    struct FailOneVidRead {
+        inner: Drive,
+        failed: bool,
+    }
+    impl ScsiTransport for FailOneVidRead {
+        fn execute(
+            &mut self,
+            cdb: &[u8],
+            direction: DataDirection,
+            data: &mut [u8],
+            timeout_ms: u32,
+        ) -> crate::scsi::Result<ScsiResult> {
+            if !self.failed && direction == DataDirection::FromDevice && cdb[3..6] == [0, 0x0e, 0x28]
+            {
+                self.failed = true;
+                return Err(fault());
+            }
+            self.inner.execute(cdb, direction, data, timeout_ms)
+        }
+    }
+    let (mut d, p) = fixture();
+    d.critical = true;
+    stage(&mut d, &p).unwrap();
+    let mut drive = FailOneVidRead {
+        inner: d,
+        failed: false,
+    };
+    cleanup(&mut drive, &p).expect("one failed read must not leave the VID callback hooked");
+    assert!(drive.failed);
+    let d = drive.inner;
+    assert_eq!(d.get(p.sites.vid.slot, 4), p.sites.vid.table.to_be_bytes());
+    assert_eq!(d.get(p.allocation.start(), p.original.len()), p.original);
+}
+
+#[test]
+fn decoded_controller_refs_includes_absolute_bit_instructions() {
+    let image = [
+        // BTST #0, @0x00a01500:32
+        0x6a, 0x30, 0x00, 0xa0, 0x15, 0x00, 0x73, 0x00,
+        // BSET #0, @0x00a01600:32
+        0x6a, 0x38, 0x00, 0xa0, 0x16, 0x00, 0x70, 0x00,
+    ];
+    let starts: Vec<u32> = decoded_controller_refs(&image, 0xa00000)
+        .iter()
+        .map(|r| r.start())
+        .collect();
+    assert_eq!(starts, [0xa01500, 0xa01600]);
+}
+
+#[test]
+fn low_ram_scan_sees_state_straddling_the_outermost_window() {
+    // Slots 512 bytes apart leave exactly one candidate window: [0x1000, 0x1200).
+    let scan = |at: u32, bytes: &[u8]| {
+        let (mut d, p) = fixture();
+        d.critical = true;
+        d.put(at, bytes);
+        LowRamScan::begin(&mut d, &p.profile, &[0x1000, 0x11fc], None)
+            .unwrap()
+            .expect("slots fit in one window")
+            .finish(&mut d, &p.profile, &[])
+            .unwrap()
+    };
+    assert_eq!(scan(0x1200, &[0]).expect("static window").start, 0x1000);
+    let sense = [0x70, 0, 5, 0, 0, 0, 0, 0x0a];
+    let cdb = [0x3c, 2, 0xb0, 0, 0, 0, 0, 0, 4, 0];
+    for (at, bytes) in [(0x1200, &sense[..]), (0xff0, &sense[..]), (0x1200, &cdb[..])] {
+        assert_eq!(scan(at, bytes), None, "state at {at:#x} overlaps the window");
+    }
+}
+
+#[test]
+fn cleanup_rereads_each_window_to_report_damage_without_rewriting_it() {
+    struct Log {
+        inner: Drive,
+        // (is write, CPU address, length)
+        ops: Vec<(bool, u32, usize)>,
+    }
+    impl ScsiTransport for Log {
+        fn execute(
+            &mut self,
+            cdb: &[u8],
+            direction: DataDirection,
+            data: &mut [u8],
+            timeout_ms: u32,
+        ) -> crate::scsi::Result<ScsiResult> {
+            let offset = u32::from_be_bytes([0, cdb[3], cdb[4], cdb[5]]);
+            let at = offset + if cdb[2] == 0x93 { 0xa00000 } else { 0 };
+            self.ops
+                .push((direction == DataDirection::ToDevice, at, data.len()));
+            self.inner.execute(cdb, direction, data, timeout_ms)
+        }
+    }
+    let (mut d, mut p) = fixture();
+    d.critical = true;
+    p.pointer_window = Some(shared_window(&d));
+    p.vid_window = p.pointer_window.clone();
+    p.security_window = Some(LowRamWindow {
+        start: operations::SECURITY_SLOT,
+        baseline: d.get(operations::SECURITY_SLOT, LOW_RAM_RMW_LEN),
+    });
+    stage(&mut d, &p).unwrap();
+    d.put(0xf00, &[0xfe]);
+    let mut drive = Log {
+        inner: d,
+        ops: Vec::new(),
+    };
+    cleanup(&mut drive, &p).expect("neighbour damage is reported, not fatal");
+    assert_eq!(drive.inner.get(0xf00, 1), [0xfe]);
+    let last_write = drive.ops.iter().rposition(|op| op.0).unwrap();
+    for start in [0xde0, operations::SECURITY_SLOT] {
+        let reads = drive.ops[last_write..]
+            .iter()
+            .filter(|op| **op == (false, start, LOW_RAM_RMW_LEN))
+            .count();
+        assert_eq!(reads, 1, "final check of the window at {start:#x}");
+    }
+}
+
+/// Runs window selection for slots 0xe20 and 0xea4 over otherwise static RAM.
+fn select_in_static_ram(patch: &[(u32, &[u8])], excluded: &[Range]) -> u32 {
+    let (scan_start, high) = (0xca8u32, 0xe20u32);
+    let len = high - scan_start + LOW_RAM_RMW_LEN as u32;
+    let mut ram = vec![0u8; len as usize];
+    for (at, bytes) in patch {
+        ram[(at - scan_start) as usize..][..bytes.len()].copy_from_slice(bytes);
+    }
+    select_low_ram_window(
+        &[0xe20, 0xea4],
+        Some(0xde0),
+        scan_start,
+        high,
+        scan_start,
+        &ram,
+        &ram,
+        &pioneer_optical::cdb::read_memory(scan_start, len),
+        excluded,
+    )
+    .expect("a static window")
+    .start
+}
+
+#[test]
+fn low_ram_window_excludes_sense_data_with_the_valid_bit_set() {
+    for code in [0x70, 0x71, 0xf0, 0xf1] {
+        let sense = [code, 0, 5, 0, 0, 0, 0, 0x0a];
+        assert_eq!(
+            select_in_static_ram(&[(0xf00, &sense)], &[]),
+            0xcea,
+            "response code {code:#x}"
+        );
+    }
+}
+
+#[test]
+fn low_ram_window_excludes_known_mutable_sites() {
+    let (_, mut p) = fixture();
+    p.sites.vid.slot = 0xea4;
+    p.sites.loaded = 0xf00;
+    let excluded = low_ram_mutable_ranges(&p.profile, &p.sites).unwrap();
+    assert_eq!(select_in_static_ram(&[], &[]), 0xde0);
+    // The window must end before the mutable byte; the targeted slots stay usable.
+    assert_eq!(select_in_static_ram(&[], &excluded), 0xcf0);
+}
+
+#[test]
+fn window_drift_before_the_first_write_is_refused() {
+    for vid_only in [false, true] {
+        let (mut d, mut p) = fixture();
+        d.critical = true;
+        let window = Some(shared_window(&d));
+        if vid_only {
+            p.vid_window = window;
+        } else {
+            p.pointer_window = window;
+        }
+        check_prepared(&mut d, &p, false).unwrap();
+        d.put(0xf00, &[0xfe]);
+        let error = check_prepared(&mut d, &p, false).unwrap_err().to_string();
+        let name = if vid_only { "VID" } else { "pointer" };
+        assert_eq!(error, format!("{name} low-RAM RMW window changed"));
+    }
+}
+
+#[test]
+fn window_drift_between_the_pointer_writes_stops_the_second_write() {
+    struct DriftAfterVidInstall {
+        inner: Drive,
+        low_writes: usize,
+        drifted: bool,
+    }
+    impl ScsiTransport for DriftAfterVidInstall {
+        fn execute(
+            &mut self,
+            cdb: &[u8],
+            direction: DataDirection,
+            data: &mut [u8],
+            timeout_ms: u32,
+        ) -> crate::scsi::Result<ScsiResult> {
+            let result = self.inner.execute(cdb, direction, data, timeout_ms)?;
+            if cdb[2] == 0xb0 && direction == DataDirection::ToDevice {
+                self.low_writes += 1;
+            } else if cdb[2] == 0xb0 && self.low_writes == 1 && !self.drifted {
+                // The VID write has just been read back and verified.
+                self.drifted = true;
+                self.inner.put(0xf00, &[0xfe]);
+            }
+            Ok(result)
+        }
+    }
+    let (mut d, mut p) = fixture();
+    d.critical = true;
+    p.pointer_window = Some(shared_window(&d));
+    p.vid_window = p.pointer_window.clone();
+    let mut drive = DriftAfterVidInstall {
+        inner: d,
+        low_writes: 0,
+        drifted: false,
+    };
+    let error = stage(&mut drive, &p).unwrap_err().to_string();
+    assert!(error.contains("changed before rb_pointer_write"), "{error}");
+    assert_eq!(drive.low_writes, 1);
+    assert_eq!(
+        drive.inner.get(0xe20, 4),
+        p.profile.original_table.to_be_bytes()
+    );
+}
+
+/// The smallest Normal image that `discovery::profile` and placement accept:
+/// a COMP directory and loader, an opcode registry with READ and WRITE BUFFER
+/// objects, the global-data canaries and one buffer map. The structural gap is
+/// [0xa00120, 0xa02000).
+fn synthetic_normal() -> Vec<u8> {
+    const BASE: u32 = 0x410000;
+    fn put(image: &mut [u8], at: usize, bytes: &[u8]) {
+        image[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+    fn long(image: &mut [u8], at: usize, value: u32) {
+        put(image, at, &value.to_be_bytes());
+    }
+    let mut image = vec![0xff; 0x3000];
+    let m = &mut image[..];
+    // COMP loader: directory reference, entry indexing and three destinations.
+    put(m, 0x40, &[1, 0, 0x6b, 0x20, 0, 0x41, 0x10, 0, 0x7a, 0x20]);
+    put(m, 0x4a, b"COMP");
+    put(
+        m,
+        0x60,
+        &[
+            0x0d, 0x39, 0x10, 0x19, 0x0d, 0x90, 0x0b, 0x50, 0x17, 0xf0, 0x10, 0x70, 0x7a, 0x05, 0,
+            0x41, 0x10, 0, 0x0a, 0xd0, 1, 0, 0x69, 4, 0x0f, 0xc0, 0x0b, 0x90, 0, 0, 0, 0,
+        ],
+    );
+    put(
+        m,
+        0xa0,
+        &[
+            0xa8, 0, 0x47, 0x1a, 0xa8, 1, 0x47, 0x0e, 0xa8, 2, 0x58, 0x60, 0, 0x70, 0x7a, 4, 0,
+            0xd0, 0x30, 0, 0x40, 0x0e, 0x7a, 4, 0, 0xd0, 0x20, 0, 0x40, 6, 0x7a, 4, 0, 0xd0, 0x10,
+            0,
+        ],
+    );
+    put(m, 0xc4, &[1, 0, 0x6f, 0xf5]);
+    put(m, 0xd0, &[0x0f, 0xc0, 0x5e, 0x41, 0x20, 0]);
+    // Three COMP streams: 32 zero bytes each in a stored zlib block.
+    put(m, 0x1000, b"COMP");
+    let mut stream = vec![0x78, 0x01, 0x01, 0x20, 0x00, 0xdf, 0xff];
+    stream.extend([0; 32]);
+    stream.extend([0x00, 0x20, 0x00, 0x01]);
+    for index in 0..3 {
+        let at = 0x2000 + index * 0x100;
+        long(m, at, 32);
+        put(m, at + 4, &stream);
+        long(m, 0x1004 + index * 8, BASE + at as u32);
+        long(m, 0x1008 + index * 8, BASE + (at + stream.len()) as u32);
+    }
+    // Opcode registry, then the two object initializers and callback tables.
+    put(m, 0x400, &[0; 256]);
+    for opcode in [0, 1, 3, 4, 0x12] {
+        long(m, 0x400 + opcode * 4, 0x1000);
+    }
+    for (opcode, object, init, table) in [
+        (0x3c, 0x0e20, 0x600, 0x800),
+        (0x3b, 0x0e24, 0x620, 0x840),
+    ] {
+        long(m, 0x400 + opcode * 4, object);
+        put(m, init, &[0x7a, 0x01]);
+        long(m, init + 2, BASE + table as u32);
+        put(m, init + 6, &[1, 0, 0x6b, 0xa1]);
+        long(m, init + 10, object);
+        put(m, table, &[0; 40]);
+        long(m, table + 0x10, BASE + 0x900);
+        long(m, table + 0x1a, BASE + 0x910);
+        long(m, table + 0x24, BASE + 0x920);
+    }
+    put(m, 0x900, &[0x54, 0x70]);
+    put(m, 0x910, &[0x18, 0x88, 0x54, 0x70]);
+    // Canaries at 0xa00100 and 0xa00102, and the initializer copy ending there.
+    put(m, 0x640, &[0x79, 0x01, 0xa5, 0xa5]);
+    put(m, 0x644, &[0x6b, 0xa1, 0x00, 0xa0, 0x01, 0x00]);
+    put(m, 0x64a, &[0x6b, 0xa1, 0x00, 0xa0, 0x01, 0x02]);
+    for (at, register, value) in [
+        (0x660, 0, BASE + 0x2800),
+        (0x666, 1, BASE + 0x2902),
+        (0x66c, 2, 0xa00000),
+        (0x680, 0, BASE + 0x700),
+    ] {
+        put(m, at, &[0x7a, register]);
+        long(m, at + 2, value);
+    }
+    // Buffer map: controller offsets 0x2000 and 0x3000.
+    for (row, start) in [0x2000, 0x3000].into_iter().enumerate() {
+        let at = 0x700 + row * 12;
+        put(m, at, &[row as u8, 0, 0, 0]);
+        long(m, at + 4, start);
+        long(m, at + 8, 0x100);
+    }
+    put(m, 0x718, &[0xff, 0]);
+    image
+}
+
+#[test]
+fn placement_avoids_controller_addresses_the_firmware_references() {
+    use crate::scsi::mock::{MockTransport, Reply};
+    let mut image = synthetic_normal();
+    // MOV.L #0x00a01000:32, ER0: a reference into the middle of the gap.
+    image[0x940..0x946].copy_from_slice(&[0x7a, 0x00, 0x00, 0xa0, 0x10, 0x00]);
+    let profile = discovery::profile(&image).unwrap();
+    // The only drive reads are the two canary guards.
+    let mut drive = MockTransport::always(Reply::good(vec![0xa5; 2]));
+    let spaces = find_free_spaces_with_image(&mut drive, &profile, 4, Some(&image)).unwrap();
+    let ranges: Vec<(u32, u32)> = spaces
+        .iter()
+        .map(|s| (s.cpu.start(), s.cpu.end()))
+        .collect();
+    assert_eq!(ranges, [(0xa00120, 0xa01000), (0xa01004, 0xa02000)]);
 }

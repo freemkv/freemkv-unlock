@@ -715,7 +715,17 @@ fn a_pioneer_runtime_identity_selects_the_renesas_backend() {
         Reply::good(vec![0; 64]),
     );
     let r = FreemkvUnlocker::new().unlock(&mut t, &ctx(&id));
-    assert!(!matches!(r, Ok(Some(_))), "a blank image cannot be hooked");
+    // A resident hook that cannot be verified aborts rather than falling through.
+    assert_eq!(
+        r.unwrap_err(),
+        UnlockError::Transport,
+        "a blank image cannot be hooked"
+    );
+    assert_eq!(
+        t.cdbs.get(1),
+        Some(&pioneer_optical::cdb::knock().to_vec()),
+        "the Renesas backend prepares after the identity probe"
+    );
     let region_set = build_set_cdb(Feature::Region, REGION_FREE).to_vec();
     assert!(
         !t.cdbs.contains(&region_set),
