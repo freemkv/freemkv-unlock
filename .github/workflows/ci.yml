@@ -151,9 +151,10 @@ jobs:
       - run: cargo +stable build --all-targets
         working-directory: bdemu
 
-  # Coverage is additive and NON-REQUIRED: it uploads to Codecov but never
-  # gates a merge (fail_ci_if_error is false, and it is not wired into any
-  # release gate). It mirrors the `test` job's environment — same pinned
+  # Coverage fails on a failing test, and codecov.yml holds project and patch
+  # coverage to 90% (not informational), so the Codecov status can go red. Only the
+  # upload itself is tolerated (fail_ci_if_error is false). It is not wired into any
+  # release gate. It mirrors the `test` job's environment — same pinned
   # toolchain, ubuntu-latest, no `if:` so it runs on every branch and PR just
   # as `test` does. `--locked` is intentionally omitted to match this crate's
   # policy (Cargo.lock is committed but --locked can't satisfy the path-patch layout).

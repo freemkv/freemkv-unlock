@@ -51,7 +51,8 @@ jobs:
 
   # ── Name the candidate ────────────────────────────────────────────────
   #
-  # Every push to `qa` is a release candidate, so every push gets a tag:
+  # Every push to `qa` that runs this workflow (docs-only pushes are skipped, see
+  # paths-ignore above) is a release candidate and gets a tag:
   # v<version>-rc<N>, N incrementing. That is the answer to "which build is on
   # qa right now, and is it the one I tested?" — a question that otherwise gets
   # answered from memory.

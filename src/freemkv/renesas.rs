@@ -242,6 +242,9 @@ mod hook {
 
     const TIMEOUT_MS: u32 = 10_000;
     const MAX_PAYLOAD: usize = 65536;
+    /// End of the low CPU RAM that holds the firmware's objects and state.
+    const LOW_RAM_END: u32 = 0x8000;
+    const CONTROLLER_RAM_LEN: u32 = 0x400000;
 
     pub fn sha256(bytes: &[u8]) -> String {
         Sha256::digest(bytes)
@@ -375,7 +378,7 @@ mod hook {
             ensure!(
                 offset
                     .checked_add(length)
-                    .is_some_and(|end| end <= 0x400000),
+                    .is_some_and(|end| end <= CONTROLLER_RAM_LEN),
                 "outside controller RAM"
             );
             Ok((0x93, offset))
@@ -422,7 +425,7 @@ mod hook {
     fn writable_ram(cpu: u32, length: u32) -> bool {
         length != 0
             && cpu.checked_add(length).is_some_and(|end| {
-                (cpu > 0 && end <= 0x8000) || (cpu >= 0xa00000 && end <= 0xe00000)
+                (cpu > 0 && end <= LOW_RAM_END) || (cpu >= 0xa00000 && end <= 0xe00000)
             })
     }
 
@@ -463,7 +466,10 @@ mod hook {
         cpu: u32,
         length: u32,
     ) -> Result<Vec<u8>> {
-        ensure!(length > 0 && length <= 0x400000, "read size out of bounds");
+        ensure!(
+            length > 0 && length <= CONTROLLER_RAM_LEN,
+            "read size out of bounds"
+        );
         let mut bytes = vec![0; length as usize];
         memory(connection, profile, cpu, &mut bytes, false)?;
         Ok(bytes)
@@ -519,7 +525,7 @@ mod hook {
                 && profile
                     .pointer_address
                     .checked_add(4)
-                    .is_some_and(|e| e <= 0x8000),
+                    .is_some_and(|e| e <= LOW_RAM_END),
             "object pointer must be in low RAM"
         );
         ensure!(
@@ -531,7 +537,7 @@ mod hook {
                 && profile
                     .write_pointer_address
                     .checked_add(4)
-                    .is_some_and(|e| e <= 0x8000)
+                    .is_some_and(|e| e <= LOW_RAM_END)
                 && profile.write_pointer_address != profile.pointer_address,
             "invalid independent WRITE BUFFER object"
         );
@@ -547,7 +553,7 @@ mod hook {
             )?),
             "WRITE BUFFER table outside image"
         );
-        let ram = Range::new(profile.controller_cpu_base, 0x400000)?;
+        let ram = Range::new(profile.controller_cpu_base, CONTROLLER_RAM_LEN)?;
         ensure!(
             !profile.reserved_windows.is_empty()
                 && profile
@@ -559,78 +565,55 @@ mod hook {
         Ok(())
     }
 
+    /// The 32-bit address or immediate at `instruction[field..]`, if it lies in `range`
+    /// and the decoded instruction really uses it as a 32-bit operand.
+    fn decoded_operand(
+        instruction: &[u8],
+        field: usize,
+        range: &std::ops::Range<u32>,
+    ) -> Option<u32> {
+        use h8_asm::isa::{Ea, Operand, decode_insn};
+        use h8_asm::{Mode, Target};
+        let bytes = instruction.get(field..field + 4)?;
+        let v = u32::from_be_bytes(bytes.try_into().ok()?);
+        if !range.contains(&v) {
+            return None;
+        }
+        let decoded = decode_insn(instruction, Target::H8S2000, Mode::Advanced).ok()?;
+        decoded.insn.operands.iter().find_map(|op| match *op {
+            Operand::Immediate { value, bits: 32 }
+            | Operand::Address(Ea::Absolute { value, bits: 32 })
+                if value == v =>
+            {
+                Some(v)
+            }
+            _ => None,
+        })
+    }
+
     /// Scan decoded H8S 32-bit operand instructions for references inside controller RAM.
     /// Decoding real instructions avoids cross-instruction false positives from raw 4-byte scans.
     fn decoded_controller_refs(image: &[u8], controller_base: u32) -> Vec<Range> {
-        use h8_asm::isa::{Ea, Operand, decode_insn};
-        use h8_asm::{Mode, Target};
-        let end = controller_base.saturating_add(0x400000);
+        let end = controller_base.saturating_add(CONTROLLER_RAM_LEN);
+        let range = controller_base..end;
         let mut refs = Vec::new();
         let mut i = 0usize;
         while i + 6 <= image.len() {
             let b0 = image[i];
             let b1 = image[i + 1];
-            let candidate = if b0 == 0x7a && (b1 & 0x88) == 0 {
-                let v =
-                    u32::from_be_bytes([image[i + 2], image[i + 3], image[i + 4], image[i + 5]]);
-                (controller_base..end)
-                    .contains(&v)
-                    .then(|| {
-                        decode_insn(&image[i..], Target::H8S2000, Mode::Advanced)
-                            .ok()
-                            .and_then(|d| {
-                                d.insn.operands.iter().find_map(|op| match *op {
-                                    Operand::Immediate { value, bits: 32 } if value == v => Some(v),
-                                    _ => None,
-                                })
-                            })
-                    })
-                    .flatten()
-            } else if (b0 == 0x6a || b0 == 0x6b) && ((b1 & 0x70) == 0x20) {
-                let v =
-                    u32::from_be_bytes([image[i + 2], image[i + 3], image[i + 4], image[i + 5]]);
-                (controller_base..end)
-                    .contains(&v)
-                    .then(|| {
-                        decode_insn(&image[i..], Target::H8S2000, Mode::Advanced)
-                            .ok()
-                            .and_then(|d| {
-                                d.insn.operands.iter().find_map(|op| match *op {
-                                    Operand::Address(Ea::Absolute { value, bits: 32 })
-                                        if value == v =>
-                                    {
-                                        Some(v)
-                                    }
-                                    _ => None,
-                                })
-                            })
-                    })
-                    .flatten()
+            // MOV.L #imm:32, MOV @aa:32, and the bit instructions on @aa:32.
+            let candidate = if (b0 == 0x7a && (b1 & 0x88) == 0)
+                || ((b0 == 0x6a || b0 == 0x6b) && (b1 & 0x70) == 0x20)
+                || (b0 == 0x6a && matches!(b1, 0x30 | 0x38))
+            {
+                decoded_operand(&image[i..], 2, &range)
             } else if i + 8 <= image.len()
                 && b0 == 0x01
                 && b1 == 0x00
                 && image[i + 2] == 0x6b
                 && ((image[i + 3] & 0x70) == 0x20)
             {
-                let v =
-                    u32::from_be_bytes([image[i + 4], image[i + 5], image[i + 6], image[i + 7]]);
-                let matched = (controller_base..end)
-                    .contains(&v)
-                    .then(|| {
-                        decode_insn(&image[i..], Target::H8S2000, Mode::Advanced)
-                            .ok()
-                            .and_then(|d| {
-                                d.insn.operands.iter().find_map(|op| match *op {
-                                    Operand::Address(Ea::Absolute { value, bits: 32 })
-                                        if value == v =>
-                                    {
-                                        Some(v)
-                                    }
-                                    _ => None,
-                                })
-                            })
-                    })
-                    .flatten();
+                let matched = decoded_operand(&image[i..], 4, &range);
                 if matched.is_some() {
                     i += 2; // Skip past the inner 6b 2x word so it isn't matched twice.
                 }
@@ -712,9 +695,10 @@ mod hook {
                 &owned_image
             }
         };
+        // prepare() passes the image it loaded, on purpose: it is not read a second time.
         ensure!(
             sha256(image) == profile.normal_sha256,
-            "live firmware hash mismatch"
+            "firmware image does not match its profile"
         );
         let layout = layout::inspect(image)?;
         ensure!(
@@ -753,7 +737,7 @@ mod hook {
         // Treat every concrete OEM table interval as occupied, including alternate modes.
         for table in layout.buffer_tables {
             for entry in table.entries {
-                if let Some(range) = entry.range(profile.controller_cpu_base, 0x400000)? {
+                if let Some(range) = entry.range(profile.controller_cpu_base, CONTROLLER_RAM_LEN)? {
                     occupied.push(range);
                 }
             }
@@ -794,6 +778,9 @@ mod hook {
     /// updates, avoiding non-512-byte `WRITE BUFFER` Data-Out transfers that wedge
     /// USB-SATA bridge Bulk-Out / SATA DMA state machines.
     const LOW_RAM_RMW_LEN: usize = 512;
+    /// Read past the outermost windows, so a CDB or sense struct that straddles one
+    /// is still seen. At least the widest exclusion around such a struct.
+    const LOW_RAM_SCAN_MARGIN: u32 = 32;
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub(super) struct LowRamWindow {
@@ -827,29 +814,28 @@ mod hook {
             slots: &[u32],
             preferred_start: Option<u32>,
         ) -> Result<Option<Self>> {
-            if slots.is_empty()
-                || !slots
-                    .iter()
-                    .all(|&s| s >= 2 && s.is_multiple_of(2) && writable_ram(s, 4))
+            if !slots
+                .iter()
+                .all(|&s| s >= 2 && s.is_multiple_of(2) && writable_ram(s, 4))
             {
                 return Ok(None);
             }
-            let min_slot = *slots.iter().min().unwrap();
-            let max_end = *slots.iter().max().unwrap() + 4;
+            let (Some(&min_slot), Some(&max_slot)) = (slots.iter().min(), slots.iter().max())
+            else {
+                return Ok(None);
+            };
+            let max_end = max_slot + 4;
             let win_len = LOW_RAM_RMW_LEN as u32;
             if max_end - min_slot > win_len {
                 return Ok(None);
             }
-            let mut low_bound = max_end.saturating_sub(win_len).max(2);
-            if !low_bound.is_multiple_of(2) {
-                low_bound += 1;
-            }
-            let high_bound = min_slot.min(0x8000 - win_len) & !1;
+            let low_bound = max_end.saturating_sub(win_len).max(2);
+            let high_bound = min_slot.min(LOW_RAM_END - win_len) & !1;
             if low_bound > high_bound {
                 return Ok(None);
             }
-            let scan_start = low_bound;
-            let scan_end = high_bound + win_len;
+            let scan_start = low_bound.saturating_sub(LOW_RAM_SCAN_MARGIN).max(2);
+            let scan_end = (high_bound + win_len + LOW_RAM_SCAN_MARGIN).min(LOW_RAM_END);
             let scan_len = scan_end - scan_start;
             let pass1_cdb = pioneer_optical::cdb::read_memory(scan_start, scan_len);
             let pass1 = read(connection, profile, scan_start, scan_len)?;
@@ -874,18 +860,13 @@ mod hook {
             // Split Pass 2 into two reads so the active CDB buffer's length/offset
             // bytes are guaranteed to differ from Pass 1's single read CDB.
             let half = ((scan_len / 2) & !1).max(2);
-            let pass2 = if half < scan_len {
-                let mut buf = read(connection, profile, self.scan_start, half)?;
-                buf.extend(read(
-                    connection,
-                    profile,
-                    self.scan_start + half,
-                    scan_len - half,
-                )?);
-                buf
-            } else {
-                read(connection, profile, self.scan_start, scan_len)?
-            };
+            let mut pass2 = read(connection, profile, self.scan_start, half)?;
+            pass2.extend(read(
+                connection,
+                profile,
+                self.scan_start + half,
+                scan_len - half,
+            )?);
             Ok(select_low_ram_window(
                 &self.slots,
                 self.preferred_start,
@@ -926,9 +907,10 @@ mod hook {
         // 2. Exclude any active CDB + command-state struct ([cdb-4 .. cdb+24)) and
         //    fixed-format SCSI sense buffer ([sense-6 .. sense+32)) in either snapshot.
         for buf in [pass1, pass2] {
-            for p in 0..len.saturating_sub(9) {
+            for p in 0..len.saturating_sub(8) {
                 let is_cdb = (buf[p..p + 9] == pass1_cdb[..9])
-                    || (buf[p] == 0x3c
+                    || (p + 9 < len
+                        && buf[p] == 0x3c
                         && buf[p + 1] == 0x02
                         && buf[p + 2] == 0xb0
                         && buf[p + 9] == 0x00);
@@ -939,7 +921,8 @@ mod hook {
                 }
             }
             for p in 0..len.saturating_sub(7) {
-                if matches!(buf[p], 0x70 | 0x71)
+                // Bit 7 of the response code is VALID, not part of the format.
+                if matches!(buf[p] & 0x7f, 0x70 | 0x71)
                     && buf[p + 1] == 0x00
                     && matches!(buf[p + 7], 0x0a | 0x0e | 0x12)
                 {
@@ -1014,20 +997,10 @@ mod hook {
 
     fn low_ram_mutable_ranges(profile: &Profile, sites: &operations::Sites) -> Result<Vec<Range>> {
         let mut ranges = Vec::new();
-        for (at, length) in [
-            (profile.pointer_address, 4),
-            (sites.vid.slot, 4),
-            (sites.security_slot, 4),
-            (sites.acquisition.cpu_address, 4),
-            (sites.reset.cpu_address, 4),
-            (sites.loaded, 1),
-            (sites.checked, 1),
-            (sites.result, 1),
-            (sites.read_engine_state, 1),
-            (sites.buffers[0], 16),
-            (sites.buffers[1], 16),
-        ] {
-            if at > 0 && at.checked_add(length).is_some_and(|e| e <= 0x8000) {
+        for (at, length) in
+            std::iter::once((profile.pointer_address, 4)).chain(sites.mutable_sites())
+        {
+            if at > 0 && at.checked_add(length).is_some_and(|e| e <= LOW_RAM_END) {
                 ranges.push(Range::new(at, length)?);
             }
         }
@@ -1071,13 +1044,23 @@ mod hook {
                     }
                     live
                 }
-                Err(_) if allow_cached_baseline_on_read_err => win.baseline.clone(),
+                Err(e) if allow_cached_baseline_on_read_err => {
+                    tracing::warn!(
+                        target: "freemkv::disc",
+                        phase = "renesas_low_ram_cached_baseline",
+                        step,
+                        window_start = format_args!("{:#x}", win.start),
+                        error = %e,
+                        "low-RAM window read failed; writing from the earlier snapshot"
+                    );
+                    win.baseline.clone()
+                }
                 Err(e) => return Err(e),
             };
             block[offset..offset + 4].copy_from_slice(value);
             tracing::debug!(
                 target: "freemkv::disc",
-                phase = "renesas_stage_step",
+                phase = "renesas_low_ram_write",
                 step,
                 selector = "0xb0",
                 address = format_args!("{:#x}", slot),
@@ -1118,18 +1101,7 @@ mod hook {
         let mut profile = discovery::profile(&image)?;
         profile.guards.push(sites.acquisition.clone());
         profile.guards.push(sites.reset.clone());
-        for (at, length) in [
-            (sites.vid.slot, 4),
-            (sites.security_slot, 4),
-            (sites.acquisition.cpu_address, 4),
-            (sites.reset.cpu_address, 4),
-            (sites.loaded, 1),
-            (sites.checked, 1),
-            (sites.result, 1),
-            (sites.read_engine_state, 1),
-            (sites.buffers[0], 16),
-            (sites.buffers[1], 16),
-        ] {
+        for (at, length) in sites.mutable_sites() {
             profile.occupied.push(Range::new(at, length)?);
         }
         let space = find_free_space_with_image(
@@ -1221,41 +1193,31 @@ mod hook {
         )?;
         // Snapshot candidate 512-byte low-RAM RMW windows before the intervening
         // identity probe so Pass 2 proves every neighboring byte stayed invariant.
+        // A resident hook is never written to, so it needs no windows.
         let preferred_ptr = Some(profile.pointer_address.saturating_sub(0x40));
-        let shared_pointer_scan = LowRamScan::begin(
-            connection,
-            &profile,
-            &[profile.pointer_address, sites.vid.slot],
-            preferred_ptr,
-        )?;
-        let separate_scans = if shared_pointer_scan.is_none() {
-            Some((
-                LowRamScan::begin(
-                    connection,
-                    &profile,
-                    &[profile.pointer_address],
-                    preferred_ptr,
-                )?,
-                LowRamScan::begin(connection, &profile, &[sites.vid.slot], None)?,
-            ))
-        } else {
+        let shared_pointer_scan = if existing {
             None
+        } else {
+            LowRamScan::begin(
+                connection,
+                &profile,
+                &[profile.pointer_address, sites.vid.slot],
+                preferred_ptr,
+            )?
         };
-        let security_scan = LowRamScan::begin(
-            connection,
-            &profile,
-            &[sites.security_slot],
-            Some(sites.security_slot),
-        )?;
+        let security_scan = if existing {
+            None
+        } else {
+            LowRamScan::begin(
+                connection,
+                &profile,
+                &[sites.security_slot],
+                Some(sites.security_slot),
+            )?
+        };
         // Issue an intervening read-only vendor identity command so the second
         // read proves both SDRAM and low-RAM windows stayed invariant across real drive work.
-        let probe = generic_cdb(
-            connection,
-            &pioneer_optical::cdb::vendor_identity(),
-            DataDirection::FromDevice,
-            vec![0; pioneer_optical::IDENTITY_LEN],
-        )?;
-        ensure!(probe.status == 0, "intervening identity probe rejected");
+        identity_probe(connection)?;
         ensure!(
             read(
                 connection,
@@ -1266,24 +1228,17 @@ mod hook {
             "allocation not stable"
         );
         let excluded_ranges = low_ram_mutable_ranges(&profile, &sites)?;
-        let (pointer_window, vid_window) = match shared_pointer_scan {
-            Some(scan) => {
-                let win = scan.finish(connection, &profile, &excluded_ranges)?;
-                (win.clone(), win)
-            }
-            None => {
-                let (p_scan, v_scan) = separate_scans.unwrap();
-                (
-                    p_scan
-                        .map(|s| s.finish(connection, &profile, &excluded_ranges))
-                        .transpose()?
-                        .flatten(),
-                    v_scan
-                        .map(|s| s.finish(connection, &profile, &excluded_ranges))
-                        .transpose()?
-                        .flatten(),
-                )
-            }
+        let (pointer_window, vid_window) = if existing {
+            (None, None)
+        } else {
+            select_pointer_windows(
+                connection,
+                &profile,
+                shared_pointer_scan,
+                sites.vid.slot,
+                preferred_ptr,
+                &excluded_ranges,
+            )?
         };
         let security_window = security_scan
             .map(|s| s.finish(connection, &profile, &excluded_ranges))
@@ -1330,6 +1285,49 @@ mod hook {
             vid_window,
             security_window,
         })
+    }
+    fn identity_probe(connection: &mut dyn ScsiTransport) -> Result<()> {
+        let probe = generic_cdb(
+            connection,
+            &pioneer_optical::cdb::vendor_identity(),
+            DataDirection::FromDevice,
+            vec![0; pioneer_optical::IDENTITY_LEN],
+        )?;
+        ensure!(probe.status == 0, "intervening identity probe rejected");
+        Ok(())
+    }
+    /// The READ BUFFER and VID windows: one shared by both slots when `shared` yields it,
+    /// else one per slot, so a slot falls back to 4 bytes only if it has no window itself.
+    fn select_pointer_windows(
+        connection: &mut dyn ScsiTransport,
+        profile: &Profile,
+        shared: Option<LowRamScan>,
+        vid_slot: u32,
+        preferred_start: Option<u32>,
+        excluded_ranges: &[Range],
+    ) -> Result<(Option<LowRamWindow>, Option<LowRamWindow>)> {
+        if let Some(scan) = shared
+            && let Some(win) = scan.finish(connection, profile, excluded_ranges)?
+        {
+            return Ok((Some(win.clone()), Some(win)));
+        }
+        let pointer_scan = LowRamScan::begin(
+            connection,
+            profile,
+            &[profile.pointer_address],
+            preferred_start,
+        )?;
+        let vid_scan = LowRamScan::begin(connection, profile, &[vid_slot], None)?;
+        identity_probe(connection)?;
+        let pointer_window = pointer_scan
+            .map(|s| s.finish(connection, profile, excluded_ranges))
+            .transpose()?
+            .flatten();
+        let vid_window = vid_scan
+            .map(|s| s.finish(connection, profile, excluded_ranges))
+            .transpose()?
+            .flatten();
+        Ok((pointer_window, vid_window))
     }
     pub(super) fn verify_state(connection: &mut dyn ScsiTransport, p: &Prepared) -> Result<()> {
         // Software loaded-key, cache-valid, cache-result. Not hardware attestation.
@@ -1382,7 +1380,10 @@ mod hook {
             );
         }
         let vid_original = p.sites.vid.table.to_be_bytes();
-        if read(connection, profile, p.sites.vid.slot, 4)? != vid_original {
+        // As above: a slot that cannot be read is restored, not assumed stock.
+        let vid_already_stock =
+            read(connection, profile, p.sites.vid.slot, 4).is_ok_and(|cur| cur == vid_original);
+        if !vid_already_stock {
             tracing::debug!(
                 target: "freemkv::disc",
                 phase = "renesas_cleanup_step",
@@ -1447,7 +1448,54 @@ mod hook {
                 "allocation restore failed"
             );
         }
+        warn_on_window_damage(connection, p);
         Ok(())
+    }
+    /// Report bytes around the restored slots that differ from the snapshot, as a cut-short
+    /// 512-byte write leaves them. The firmware may have changed them itself, so they are
+    /// not written back.
+    fn warn_on_window_damage(connection: &mut dyn ScsiTransport, p: &Prepared) {
+        let slots = [
+            p.profile.pointer_address,
+            p.sites.vid.slot,
+            p.sites.security_slot,
+        ];
+        let mut seen = Vec::new();
+        for win in [&p.pointer_window, &p.vid_window, &p.security_window]
+            .into_iter()
+            .flatten()
+        {
+            if seen.contains(&win.start) {
+                continue;
+            }
+            seen.push(win.start);
+            match read(connection, &p.profile, win.start, win.baseline.len() as u32) {
+                Ok(live) => {
+                    let changed = (win.start..)
+                        .zip(live.iter().zip(&win.baseline))
+                        .filter(|&(at, (now, before))| {
+                            now != before && !slots.iter().any(|&s| (s..s + 4).contains(&at))
+                        })
+                        .count();
+                    if changed > 0 {
+                        tracing::warn!(
+                            target: "freemkv::disc",
+                            phase = "renesas_cleanup_window_changed",
+                            window_start = format_args!("{:#x}", win.start),
+                            changed,
+                            "low-RAM bytes around a restored slot differ from the snapshot"
+                        );
+                    }
+                }
+                Err(e) => tracing::warn!(
+                    target: "freemkv::disc",
+                    phase = "renesas_cleanup_window_unread",
+                    window_start = format_args!("{:#x}", win.start),
+                    error = %e,
+                    "could not re-read a low-RAM window after cleanup"
+                ),
+            }
+        }
     }
     pub(super) fn preparation_error(e: anyhow::Error, existing: bool) -> crate::UnlockError {
         tracing::debug!(target:"freemkv::disc", error=%e, "Pioneer preparation declined");
@@ -1510,6 +1558,10 @@ mod hook {
             )? == p.original,
             "allocation changed"
         );
+        // A resident hook is not written again, so live neighbours do not matter.
+        if existing {
+            return Ok(());
+        }
         if let Some(win) = &p.pointer_window {
             ensure!(
                 read(connection, &p.profile, win.start, win.baseline.len() as u32)? == win.baseline,
@@ -2048,7 +2100,7 @@ mod hook {
     pub(super) mod operations {
         //! Firmware-bound activation and runtime protocol.
         use crate::freemkv::renesas::hook::{
-            Guard, Relocation, Trampoline,
+            Guard, LOW_RAM_END, Relocation, Trampoline,
             firmware::{
                 Ea, Insn, Operand, Reg, Size, abs, cdb_byte, compare_byte, emit, emit_op,
                 instruction, pop, push,
@@ -2203,7 +2255,7 @@ mod hook {
             let state =
                 h8_asm::image::read_u16(image, at + 2).context("missing read-engine state")? as u32;
             ensure!(
-                (1..0x8000).contains(&state),
+                (1..LOW_RAM_END).contains(&state),
                 "unsupported read-engine state address"
             );
             Ok(state)
@@ -3037,7 +3089,7 @@ mod hook {
                     security_layout(image, base, object)?;
                 verify_security_object(image, base, security_slot, object)?;
                 ensure!(
-                    checked < 0x8000 && result < 0x8000,
+                    checked < LOW_RAM_END && result < LOW_RAM_END,
                     "unsupported cache address width"
                 );
                 let dispatcher = internal_dispatcher(image, base)?;
@@ -3060,6 +3112,21 @@ mod hook {
                     dispatcher,
                     buffers,
                 })
+            }
+            /// `(address, length)` of everything the firmware or this hook changes at runtime.
+            pub(super) fn mutable_sites(&self) -> [(u32, u32); 10] {
+                [
+                    (self.vid.slot, 4),
+                    (self.security_slot, 4),
+                    (self.acquisition.cpu_address, 4),
+                    (self.reset.cpu_address, 4),
+                    (self.loaded, 1),
+                    (self.checked, 1),
+                    (self.result, 1),
+                    (self.read_engine_state, 1),
+                    (self.buffers[0], 16),
+                    (self.buffers[1], 16),
+                ]
             }
             pub(super) fn policy_table(&self, base: u32, payload_len: usize) -> u32 {
                 base + (payload_len - self.table_length) as u32

@@ -687,7 +687,7 @@ fn free_space_search_rejects_invalid_payloads_and_unbound_live_images() {
         assert!(find_free_space(&mut drive, &profile, size, 4).is_err());
     }
     assert_eq!(drive.calls(), 0);
-    assert!(find_free_spaces(&mut drive, &profile, 4).unwrap_err().to_string().contains("hash mismatch"));
+    assert!(find_free_spaces(&mut drive, &profile, 4).unwrap_err().to_string().contains("does not match its profile"));
     assert!(drive.calls() > 0);
 }
 
@@ -1313,4 +1313,63 @@ fn placement_avoids_controller_addresses_the_firmware_references() {
         .map(|s| (s.cpu.start(), s.cpu.end()))
         .collect();
     assert_eq!(ranges, [(0xa00120, 0xa01000), (0xa01004, 0xa02000)]);
+}
+
+#[test]
+fn each_pointer_gets_its_own_window_when_no_shared_one_is_usable() {
+    /// A runtime byte at 0xe50 that changes across every identity probe.
+    struct Busy {
+        inner: Drive,
+        probes: usize,
+    }
+    impl ScsiTransport for Busy {
+        fn execute(
+            &mut self,
+            cdb: &[u8],
+            direction: DataDirection,
+            data: &mut [u8],
+            timeout_ms: u32,
+        ) -> crate::scsi::Result<ScsiResult> {
+            if cdb == pioneer_optical::cdb::vendor_identity() {
+                self.probes += 1;
+                self.inner.put(0xe50, &[self.probes as u8]);
+                return Ok(ScsiResult {
+                    status: 0,
+                    bytes_transferred: data.len(),
+                    sense: [0; 32],
+                });
+            }
+            self.inner.execute(cdb, direction, data, timeout_ms)
+        }
+    }
+    // The shared scan finds no window (0xea4), or cannot span both slots (0x1400).
+    for vid_slot in [0xea4, 0x1400] {
+        let (mut d, p) = fixture();
+        d.critical = true;
+        let mut drive = Busy {
+            inner: d,
+            probes: 0,
+        };
+        let shared =
+            LowRamScan::begin(&mut drive, &p.profile, &[0xe20, vid_slot], Some(0xde0)).unwrap();
+        assert_eq!(shared.is_some(), vid_slot == 0xea4);
+        drive.inner.put(0xe50, &[0xff]);
+        let (pointer, vid) = select_pointer_windows(
+            &mut drive,
+            &p.profile,
+            shared,
+            vid_slot,
+            Some(0xde0),
+            &[],
+        )
+        .unwrap();
+        let pointer = pointer.expect("READ BUFFER slot has a window of its own");
+        let vid = vid.expect("VID slot has a window of its own");
+        assert!(pointer.contains_slot(0xe20));
+        assert!(vid.contains_slot(vid_slot));
+        assert_eq!(drive.probes, 1, "the separate passes are a probe apart");
+        for window in [pointer, vid] {
+            assert!(!(window.start..window.start + 512).contains(&0xe50));
+        }
+    }
 }

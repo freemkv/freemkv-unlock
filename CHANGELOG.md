@@ -5,6 +5,8 @@
 ### Fixed
 
 - Pioneer Renesas low-RAM callback pointer writes (`vid_pointer_write`, `rb_pointer_write`, and `cleanup()` pointer/policy restores) now use dynamically discovered, invariance-verified 512-byte read-modify-write windows over `0x3B 02 B0` (excluding active CDB/sense structs and mutable runtime sites, with automatic 4-byte fallback), so USB-SATA bridges that stall on non-512-byte `WRITE BUFFER` Data-Out transfers complete cleanly.
+- A Pioneer Renesas drive with the hook already resident is no longer reported as a transport failure because an unrelated low-RAM byte changed.
+- When no single 512-byte window serves both callback pointers, each gets its own, so fewer writes fall back to 4 bytes; `cleanup()` still restores the VID callback when its first read fails.
 
 ## [1.8.12] — 2026-12-18
 

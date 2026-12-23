@@ -8,10 +8,10 @@ implementation of it. It recognizes a bundled catalog of supported drives
 bus-encryption barrier so the drive serves readable sectors. Content-key
 decryption is a separate concern, handled by the consumer.
 
-Clients never name this module directly —
-[libfreemkv](https://github.com/freemkv/libfreemkv) dispatches through
-`freemkv_unlock::all_unlockers()`, and this module answers `unlock_features()` /
-`unlock_bus()` when the drive identity is one it supports.
+Clients of libfreemkv never name this module:
+[libfreemkv](https://github.com/freemkv/libfreemkv) puts `LdUnlocker` in its own
+list of unlockers and drives it through the `Unlocker` trait. `claims()` says
+whether this module owns a drive identity, and `unlock()` removes the barrier.
 
 ## Scope: non-persistent unlock only
 
