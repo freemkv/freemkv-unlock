@@ -2325,3 +2325,38 @@ fn a_detached_hook_still_lets_the_live_window_be_used() {
         "the old snapshot was written"
     );
 }
+
+#[test]
+fn a_failed_unlock_on_a_resident_hook_writes_nothing() {
+    use crate::freemkv::Backend as _;
+    // The caller reports a failure, or the final check finds the payload changed.
+    for success in [false, true] {
+        let (mut d, mut p) = activated(true);
+        p.original = p.payload.clone();
+        // prepare() selects no windows for a resident hook.
+        p.pointer_window = None;
+        p.vid_window = None;
+        p.security_window = None;
+        if success {
+            d.put(p.allocation.start(), &[0x56]);
+        }
+        let installed = (p.installed_pointer, p.vid_installed_pointer);
+        let mut backend = crate::freemkv::renesas::Backend {
+            prepared: Some(p),
+            existing: true,
+            touched: true,
+        };
+        let mut drive = Log {
+            inner: d,
+            ops: Vec::new(),
+        };
+        assert_eq!(
+            backend.finish(&mut drive, success).unwrap_err(),
+            crate::UnlockError::Transport
+        );
+        assert!(drive.ops.iter().all(|op| !op.0), "success {success}");
+        assert_eq!(drive.inner.get(0xe20, 4), installed.0);
+        let slot = backend.prepared.as_ref().unwrap().sites.vid.slot;
+        assert_eq!(drive.inner.get(slot, 4), installed.1);
+    }
+}
