@@ -601,7 +601,7 @@ mod hook {
         while i + 6 <= image.len() {
             let b0 = image[i];
             let b1 = image[i + 1];
-            // MOV.L #imm:32, MOV @aa:32, and the bit instructions on @aa:32.
+            // Long immediates, MOV @aa:32, and the bit instructions on @aa:32.
             let candidate = if (b0 == 0x7a && (b1 & 0x88) == 0)
                 || ((b0 == 0x6a || b0 == 0x6b) && (b1 & 0x70) == 0x20)
                 || (b0 == 0x6a && matches!(b1, 0x30 | 0x38))
@@ -1487,13 +1487,17 @@ mod hook {
                         );
                     }
                 }
-                Err(e) => tracing::warn!(
-                    target: "freemkv::disc",
-                    phase = "renesas_cleanup_window_unread",
-                    window_start = format_args!("{:#x}", win.start),
-                    error = %e,
-                    "could not re-read a low-RAM window after cleanup"
-                ),
+                Err(e) => {
+                    tracing::warn!(
+                        target: "freemkv::disc",
+                        phase = "renesas_cleanup_window_unread",
+                        window_start = format_args!("{:#x}", win.start),
+                        error = %e,
+                        "could not re-read a low-RAM window after cleanup"
+                    );
+                    // On a stalled bridge every further read costs a full timeout.
+                    return;
+                }
             }
         }
     }

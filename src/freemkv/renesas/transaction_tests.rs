@@ -1049,7 +1049,7 @@ fn low_ram_scan_sees_state_straddling_the_outermost_window() {
 }
 
 #[test]
-fn cleanup_rereads_each_window_to_report_damage_without_rewriting_it() {
+fn cleanup_rereads_each_window_once_and_rewrites_none() {
     struct Log {
         inner: Drive,
         // (is write, CPU address, length)
