@@ -2238,11 +2238,16 @@ fn one_refused_read_does_not_hide_a_damaged_write_buffer_slot() {
 
 #[test]
 fn a_half_written_hook_that_garbles_reads_is_still_restored() {
-    let (mut d, p) = activated(false);
-    d.broken_hook_garbles = true;
-    d.put(0xe20, &[0x00, 0xa0, 0x75, 0x4a]);
-    cleanup(&mut d, &p).unwrap();
-    stock(&d, &p);
+    for windows in [false, true] {
+        let (mut d, p) = activated(windows);
+        d.broken_hook_garbles = true;
+        d.put(0xe20, &[0x00, 0xa0, 0x75, 0x4a]);
+        let result = cleanup(&mut d, &p).map_err(|e| e.to_string());
+        assert_eq!(result, Ok(()), "windows {windows}");
+        stock(&d, &p);
+        // Nothing read through the broken hook may be written back.
+        assert!(!d.get(0xde0, LOW_RAM_RMW_LEN).contains(&0xff));
+    }
 }
 
 #[test]
