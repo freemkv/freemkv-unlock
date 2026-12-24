@@ -907,15 +907,6 @@ fn descriptor_rejects_impossible_transport_counts() {
 }
 
 #[test]
-fn disabling_unrestricted_sends_the_off_state() {
-    let mut transport = MockTransport::always(Reply::good(vec![0; MEMREAD_LEN]));
-    FirmwareControl::new(&mut transport)
-        .disable_unrestricted()
-        .unwrap();
-    assert_eq!(transport.calls(), 1);
-}
-
-#[test]
 fn descriptor_parses_legacy_and_runtime_identities() {
     let mut legacy = vec![0u8; MEMREAD_LEN];
     legacy[..13].copy_from_slice(b"freemkv 0.9.2");

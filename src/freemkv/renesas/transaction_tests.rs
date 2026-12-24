@@ -647,9 +647,12 @@ fn raw_diagnostic_commands_reject_invalid_requests_before_io() {
         assert!(generic_cdb(&mut drive, &cdb, direction, bytes).is_err());
     }
     assert_eq!(drive.calls(), 0);
-    for direction in [DataDirection::None, DataDirection::ToDevice] {
+    for (direction, bytes) in [
+        (DataDirection::None, vec![]),
+        (DataDirection::ToDevice, vec![0x5a; 16]),
+    ] {
         let mut drive = MockTransport::always(Reply::good(vec![0; 16]));
-        let reply = generic_cdb(&mut drive, &[0; 10], direction, vec![]).unwrap();
+        let reply = generic_cdb(&mut drive, &[0; 10], direction, bytes).unwrap();
         assert!(reply.data.is_empty());
     }
 }
@@ -1043,33 +1046,40 @@ fn low_ram_scan_sees_state_straddling_the_outermost_window() {
     assert_eq!(scan(0x1200, &[0]).expect("static window").start, 0x1000);
     let sense = [0x70, 0, 5, 0, 0, 0, 0, 0x0a];
     let cdb = [0x3c, 2, 0xb0, 0, 0, 0, 0, 0, 4, 0];
-    for (at, bytes) in [(0x1200, &sense[..]), (0xff0, &sense[..]), (0x1200, &cdb[..])] {
+    for (at, bytes) in [
+        (0x1200, &sense[..]),
+        (0xff0, &sense[..]),
+        // The farthest start whose 32-byte reach still touches the window.
+        (0xfe1, &sense[..]),
+        (0x1200, &cdb[..]),
+    ] {
         assert_eq!(scan(at, bytes), None, "state at {at:#x} overlaps the window");
+    }
+}
+
+/// Records each transfer as (is write, CPU address, length).
+struct Log {
+    inner: Drive,
+    ops: Vec<(bool, u32, usize)>,
+}
+impl ScsiTransport for Log {
+    fn execute(
+        &mut self,
+        cdb: &[u8],
+        direction: DataDirection,
+        data: &mut [u8],
+        timeout_ms: u32,
+    ) -> crate::scsi::Result<ScsiResult> {
+        let offset = u32::from_be_bytes([0, cdb[3], cdb[4], cdb[5]]);
+        let at = offset + if cdb[2] == 0x93 { 0xa00000 } else { 0 };
+        self.ops
+            .push((direction == DataDirection::ToDevice, at, data.len()));
+        self.inner.execute(cdb, direction, data, timeout_ms)
     }
 }
 
 #[test]
 fn cleanup_rereads_each_window_once_and_rewrites_none() {
-    struct Log {
-        inner: Drive,
-        // (is write, CPU address, length)
-        ops: Vec<(bool, u32, usize)>,
-    }
-    impl ScsiTransport for Log {
-        fn execute(
-            &mut self,
-            cdb: &[u8],
-            direction: DataDirection,
-            data: &mut [u8],
-            timeout_ms: u32,
-        ) -> crate::scsi::Result<ScsiResult> {
-            let offset = u32::from_be_bytes([0, cdb[3], cdb[4], cdb[5]]);
-            let at = offset + if cdb[2] == 0x93 { 0xa00000 } else { 0 };
-            self.ops
-                .push((direction == DataDirection::ToDevice, at, data.len()));
-            self.inner.execute(cdb, direction, data, timeout_ms)
-        }
-    }
     let (mut d, mut p) = fixture();
     d.critical = true;
     p.pointer_window = Some(shared_window(&d));
@@ -1410,4 +1420,236 @@ fn a_failed_window_reread_after_cleanup_is_not_repeated() {
     // Everything is stock already, so the only window reads are the damage check's.
     cleanup(&mut drive, &p).expect("the check cannot fail a good cleanup");
     assert_eq!(drive.window_reads, 1, "each stalled read costs a full timeout");
+}
+
+/// Every slot and the borrowed SDRAM are back to what the firmware had.
+fn stock(d: &Drive, p: &Prepared) {
+    assert_eq!(
+        d.get(operations::SECURITY_SLOT, 4),
+        p.sites.security_table.to_be_bytes()
+    );
+    assert_eq!(d.get(0xe20, 4), p.profile.original_table.to_be_bytes());
+    assert_eq!(d.get(p.sites.vid.slot, 4), p.sites.vid.table.to_be_bytes());
+    assert_eq!(d.get(p.allocation.start(), p.original.len()), p.original);
+}
+
+/// Fails the first read of `length` bytes at CPU address `at`.
+struct FailOneRead {
+    inner: Drive,
+    at: u32,
+    length: usize,
+    failed: bool,
+}
+impl ScsiTransport for FailOneRead {
+    fn execute(
+        &mut self,
+        cdb: &[u8],
+        direction: DataDirection,
+        data: &mut [u8],
+        timeout_ms: u32,
+    ) -> crate::scsi::Result<ScsiResult> {
+        let offset = u32::from_be_bytes([0, cdb[3], cdb[4], cdb[5]]);
+        let at = offset + if cdb[2] == 0x93 { 0xa00000 } else { 0 };
+        if !self.failed
+            && direction == DataDirection::FromDevice
+            && at == self.at
+            && data.len() == self.length
+        {
+            self.failed = true;
+            return Err(fault());
+        }
+        self.inner.execute(cdb, direction, data, timeout_ms)
+    }
+}
+
+/// Cleans up a staged drive on which one read of `length` bytes at `at` fails.
+fn cleanup_past_one_failed_read(d: Drive, p: &Prepared, at: u32, length: usize) {
+    let mut drive = FailOneRead {
+        inner: d,
+        at,
+        length,
+        failed: false,
+    };
+    cleanup(&mut drive, p).expect("one failed read must not end cleanup");
+    assert!(drive.failed);
+    stock(&drive.inner, p);
+}
+
+#[test]
+fn cleanup_survives_one_failed_vid_window_read() {
+    let (mut d, mut p) = fixture();
+    d.critical = true;
+    // Only the VID slot has a window, so the failed read is its own.
+    p.vid_window = Some(shared_window(&d));
+    stage(&mut d, &p).unwrap();
+    cleanup_past_one_failed_read(d, &p, 0xde0, LOW_RAM_RMW_LEN);
+}
+
+#[test]
+fn cleanup_survives_one_failed_policy_window_read() {
+    let (mut d, mut p) = fixture();
+    d.critical = true;
+    p.security_window = Some(LowRamWindow {
+        start: operations::SECURITY_SLOT,
+        baseline: d.get(operations::SECURITY_SLOT, LOW_RAM_RMW_LEN),
+    });
+    stage(&mut d, &p).unwrap();
+    d.put(
+        operations::SECURITY_SLOT,
+        &operations::policy_table(p.allocation.start(), p.payload.len()).to_be_bytes(),
+    );
+    cleanup_past_one_failed_read(d, &p, operations::SECURITY_SLOT, LOW_RAM_RMW_LEN);
+}
+
+#[test]
+fn cleanup_survives_one_failed_sdram_comparison_read() {
+    let (mut d, p) = fixture();
+    d.critical = true;
+    stage(&mut d, &p).unwrap();
+    cleanup_past_one_failed_read(d, &p, p.allocation.start(), p.original.len());
+}
+
+#[test]
+fn separate_pointer_and_vid_windows_stage_and_clean_up() {
+    // (VID slot, VID window start, a neighbour only that window holds): the windows
+    // are apart, then overlapping so that the READ BUFFER one also holds the VID slot.
+    for (slot, start, neighbour) in [(0x1400, 0x1400, 0x1500), (0xe28, 0xd00, 0xd10)] {
+        let (mut d, mut p) = fixture();
+        d.critical = true;
+        p.sites.vid.slot = slot;
+        d.put(slot, &p.sites.vid.table.to_be_bytes());
+        d.put(neighbour, &[0x11]);
+        d.put(0xf80, &[0x22]);
+        let pointer_window = shared_window(&d);
+        let vid_window = LowRamWindow {
+            start,
+            baseline: d.get(start, LOW_RAM_RMW_LEN),
+        };
+        p.pointer_window = Some(pointer_window.clone());
+        p.vid_window = Some(vid_window.clone());
+
+        d.put(neighbour, &[0x33]);
+        let error = check_prepared(&mut d, &p, false).unwrap_err().to_string();
+        assert_eq!(error, "VID low-RAM RMW window changed");
+        d.put(neighbour, &[0x11]);
+        check_prepared(&mut d, &p, false).unwrap();
+
+        let mut drive = Log {
+            inner: d,
+            ops: Vec::new(),
+        };
+        stage(&mut drive, &p).unwrap();
+        assert_eq!(drive.inner.get(0xe20, 4), 0xa01040u32.to_be_bytes());
+        assert_eq!(drive.inner.get(slot, 4), 0xa01080u32.to_be_bytes());
+        cleanup(&mut drive, &p).unwrap();
+        stock(&drive.inner, &p);
+        for window in [&pointer_window, &vid_window] {
+            assert_eq!(
+                drive.inner.get(window.start, LOW_RAM_RMW_LEN),
+                window.baseline
+            );
+        }
+        let low_writes: Vec<(u32, usize)> = drive
+            .ops
+            .iter()
+            .filter(|op| op.0 && op.1 < LOW_RAM_END)
+            .map(|op| (op.1, op.2))
+            .collect();
+        let (vid, pointer) = ((start, LOW_RAM_RMW_LEN), (0xde0, LOW_RAM_RMW_LEN));
+        assert_eq!(low_writes, [vid, pointer, pointer, vid]);
+    }
+}
+
+#[test]
+fn backend_rolls_back_an_install_that_fails_partway() {
+    use crate::freemkv::Backend as _;
+    let (mut d, p) = fixture();
+    d.critical = true;
+    d.partial_pointer = true;
+    let mut backend = crate::freemkv::renesas::Backend {
+        prepared: Some(p),
+        existing: false,
+        touched: false,
+    };
+    assert_eq!(
+        backend.install(&mut d, false).unwrap_err(),
+        crate::UnlockError::Transport
+    );
+    assert_eq!(
+        backend.finish(&mut d, false).unwrap_err(),
+        crate::UnlockError::Transport
+    );
+    stock(&d, backend.prepared.as_ref().unwrap());
+}
+
+#[test]
+fn backend_leaves_a_foreign_hook_found_before_the_first_write() {
+    use crate::freemkv::Backend as _;
+    let (mut d, p) = fixture();
+    d.critical = true;
+    let slot = p.sites.vid.slot;
+    d.put(slot, &0xdeadbeefu32.to_be_bytes());
+    let mut backend = crate::freemkv::renesas::Backend {
+        prepared: Some(p),
+        existing: false,
+        touched: false,
+    };
+    let mut drive = Log {
+        inner: d,
+        ops: Vec::new(),
+    };
+    assert_eq!(
+        backend.install(&mut drive, false).unwrap_err(),
+        crate::UnlockError::NotApplicable
+    );
+    backend.finish(&mut drive, false).unwrap();
+    assert!(drive.ops.iter().all(|op| !op.0), "nothing may be written");
+    assert_eq!(drive.inner.get(slot, 4), 0xdeadbeefu32.to_be_bytes());
+}
+
+#[test]
+fn decoded_controller_refs_includes_store_and_word_forms() {
+    let image = [
+        // MOV.B R0L, @0x00a01700:32
+        0x6a, 0xa8, 0x00, 0xa0, 0x17, 0x00,
+        // MOV.W @0x00a01800:32, R0
+        0x6b, 0x20, 0x00, 0xa0, 0x18, 0x00,
+        // MOV.W R0, @0x00a01900:32
+        0x6b, 0xa0, 0x00, 0xa0, 0x19, 0x00,
+        // MOV.L ER0, @0x00a01a00:32
+        0x01, 0x00, 0x6b, 0xa0, 0x00, 0xa0, 0x1a, 0x00,
+    ];
+    let starts: Vec<u32> = decoded_controller_refs(&image, 0xa00000)
+        .iter()
+        .map(|r| r.start())
+        .collect();
+    assert_eq!(starts, [0xa01700, 0xa01800, 0xa01900, 0xa01a00]);
+}
+
+#[test]
+fn low_ram_windows_stay_inside_low_ram_at_both_ends() {
+    for (slot, start) in [(2, 2), (0x7ffc, 0x7e00)] {
+        let (mut d, p) = fixture();
+        d.critical = true;
+        let mut drive = Log {
+            inner: d,
+            ops: Vec::new(),
+        };
+        let window = LowRamScan::begin(&mut drive, &p.profile, &[slot], None)
+            .unwrap()
+            .expect("an end slot fits in a window")
+            .finish(&mut drive, &p.profile, &[])
+            .unwrap()
+            .expect("static window");
+        assert_eq!(window.start, start);
+        assert!(window.contains_slot(slot));
+        assert!(
+            drive
+                .ops
+                .iter()
+                .all(|&(_, at, length)| at >= 2 && at + length as u32 <= LOW_RAM_END),
+            "{:x?}",
+            drive.ops
+        );
+    }
 }
