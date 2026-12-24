@@ -1,0 +1,6 @@
+# Fork test: lives on mci/runner-probe only. Started by a fork's pull request against that branch.
+name: mci-fork-target-probe
+on: { pull_request_target: { branches: [mci/runner-probe] } }
+permissions: {}
+jobs:
+  plain: { runs-on: [self-hosted, linux-arm], timeout-minutes: 5, steps: [ { run: "echo FORK-STEP-RAN" } ] }

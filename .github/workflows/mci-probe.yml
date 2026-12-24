@@ -1,4 +1,4 @@
-# Temporary: does each ModernCI machine type take a job? Only this branch runs it.
+# Temporary: one trusted job for the fork test. Only this branch runs it.
 name: mci-probe
 on:
   push:
@@ -6,12 +6,8 @@ on:
 permissions:
   contents: read
 jobs:
-  probe:
-    strategy:
-      fail-fast: false
-      matrix:
-        machine: [linux-arm, mac-arm, linux-x86]
-    runs-on: [self-hosted, "${{ matrix.machine }}"]
+  trusted:
+    runs-on: [self-hosted, linux-arm]
     timeout-minutes: 10
     steps:
-      - run: hostname
+      - run: echo TRUSTED-STEP-RAN; hostname
