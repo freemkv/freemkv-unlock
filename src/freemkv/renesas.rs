@@ -1035,10 +1035,10 @@ mod hook {
         Stage(&'a [u8]),
         /// Restoring: patch whatever is live; a failed read is tried once more.
         Restore,
-        /// Restoring the READ BUFFER pointer: a failed read is tried once more, then
-        /// the prepare-time snapshot is used, because the broken hook may be what
-        /// breaks reads.
-        RestoreReadBuffer,
+        /// Restoring the READ BUFFER pointer: the live window counts only if its slot holds
+        /// the installed pointer given here or the original. Otherwise a broken hook may be
+        /// what answered or refused the read, and the prepare-time snapshot is used.
+        RestoreReadBuffer(&'a [u8; 4]),
     }
 
     /// A read that cleanup depends on: two attempts at most, with no pause.
@@ -1097,15 +1097,24 @@ mod hook {
                     live
                 }
                 LiveRead::Restore => read_with_retry(connection, profile, win.start, length)?,
-                LiveRead::RestoreReadBuffer => {
-                    read_with_retry(connection, profile, win.start, length).unwrap_or_else(|e| {
+                LiveRead::RestoreReadBuffer(installed) => {
+                    let live =
+                        read_with_retry(connection, profile, win.start, length).and_then(|live| {
+                            let held = &live[offset..offset + 4];
+                            ensure!(
+                                held == installed || held == value,
+                                "the READ BUFFER slot holds an unknown pointer"
+                            );
+                            Ok(live)
+                        });
+                    live.unwrap_or_else(|e| {
                         tracing::warn!(
                             target: "freemkv::disc",
                             phase = "renesas_low_ram_cached_baseline",
                             step,
                             window_start = format_args!("{:#x}", win.start),
                             error = %e,
-                            "low-RAM window read failed; writing from the earlier snapshot"
+                            "low-RAM window cannot be trusted; writing from the earlier snapshot"
                         );
                         win.baseline.clone()
                     })
@@ -1427,7 +1436,7 @@ mod hook {
                 phase = "renesas_cleanup_write_path_unread",
                 address = format_args!("{:#x}", profile.write_pointer_address),
                 error = %e,
-                "could not check the WRITE BUFFER slot; restoring anyway"
+                "could not check the WRITE BUFFER slot; going on with the restore"
             ),
         }
         Ok(())
@@ -1453,6 +1462,13 @@ mod hook {
         // is found here. Otherwise the pointer is restored blind: reads may need it first.
         if live.is_some_and(|cur| cur == p.installed_pointer) {
             refuse_damaged_write_path(connection, profile)?;
+        } else if !pointer_already_stock {
+            tracing::warn!(
+                target: "freemkv::disc",
+                phase = "renesas_cleanup_write_path_unread",
+                address = format_args!("{:#x}", profile.pointer_address),
+                "READ BUFFER slot unreadable or unknown; restoring it without checking the WRITE BUFFER slot"
+            );
         }
         if !pointer_already_stock {
             tracing::debug!(
@@ -1467,7 +1483,7 @@ mod hook {
                 connection,
                 profile,
                 p.pointer_window.as_ref(),
-                LiveRead::RestoreReadBuffer,
+                LiveRead::RestoreReadBuffer(&p.installed_pointer),
                 profile.pointer_address,
                 &pointer,
                 "restore_rb_pointer",

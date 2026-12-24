@@ -182,15 +182,12 @@ pub trait Unlocker: Send + Sync {
         false
     }
 
-    /// Attempt to unlock the drive, whatever the mechanism (vendor CDB, profile
-    /// firmware handshake, AACS cert AKE, CSS auth):
-    /// `Ok(Some(unlocked))` = this one unlocked it (read `vid`/`bus_key`, stop);
-    /// `Ok(None)` = not this unlocker's drive (try the next); `Err(Transport)` =
-    /// stop using this drive session (abort): the bus is dead, or the drive may
-    /// have been left changed and needs a power cycle. Nothing else is `Err`: a
-    /// missing VID, rejected handshake, missing cert, or wrong disc kind all fall
-    /// through as `Ok(None)` (the VID inside `Unlocked` is best-effort). `&self`:
-    /// stateless, returns what it learned rather than stashing it.
+    /// Attempt to unlock the drive, whatever the mechanism. `Ok(Some(unlocked))`: this
+    /// one unlocked it (read `vid`/`bus_key`, stop); the VID is best-effort.
+    /// `Ok(None)`: not this unlocker's drive, no VID, a rejected handshake, a missing
+    /// cert or the wrong disc kind (try the next). `Err(Transport)`: stop using this
+    /// drive session, because the bus is dead, or the drive may have been left changed
+    /// and needs a power cycle. `&self`: stateless, returns what it learned.
     fn unlock(
         &self,
         scsi: &mut dyn ScsiTransport,

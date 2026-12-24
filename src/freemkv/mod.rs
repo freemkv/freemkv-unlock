@@ -387,17 +387,13 @@ impl Unlocker for FreemkvUnlocker {
         self.claims_in(crate::ld::profiles(), id)
     }
 
-    /// Recognise freemkv firmware by its IDENTITY knock; a stock Pioneer Renesas
-    /// drive instead gets a hook in drive RAM that lasts until a power cycle. On
-    /// freemkv firmware, lift riplock/region and open Unrestricted (best-effort).
-    /// Then set Encryption=off (the actual unlock) and read the Volume ID with a
-    /// bare `0xAD` (best-effort). `Some` when the Encryption=off set succeeded, so
-    /// the drive is unlocked whether or not the VID read did; `None` if the drive is
-    /// not one of these or could not be unlocked here.
-    /// `Err(Transport)` means stop using this drive session: the bus is dead, or
-    /// the drive may have been left changed and needs a power cycle. A configured
-    /// MediaTek loader uses `ctx.drive_id` only when the initial protocol probe
-    /// finds no identity.
+    /// Recognise freemkv firmware by its IDENTITY knock, or give a stock Pioneer Renesas
+    /// drive a hook in drive RAM that lasts until a power cycle. Set Encryption=off (the
+    /// actual unlock), then read the Volume ID; the VID and, on freemkv firmware, lifting
+    /// riplock/region and opening Unrestricted are best-effort. `Some` when
+    /// Encryption=off succeeded; `None` if the drive is not one of these or could not
+    /// be unlocked here; `Err(Transport)` as on [`Unlocker::unlock`]. A configured
+    /// MediaTek loader uses `ctx.drive_id` only when the first probe finds no identity.
     fn unlock(
         &self,
         scsi: &mut dyn ScsiTransport,
