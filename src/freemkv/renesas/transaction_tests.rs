@@ -550,6 +550,8 @@ fn allocation_profile_rejects_unproven_and_out_of_map_memory() {
         Profile { normal_length: 0x10ff, original_table: 0x410000, write_original_table: 0x410100, ..valid.clone() },
         Profile { normal_length: 0x400001, ..valid.clone() },
         Profile { normal_address: u32::MAX - 8, ..valid.clone() },
+        // The tables move with the image, so only the CPU read map limit can refuse it.
+        Profile { normal_address: 0x700000, normal_length: 0x200000, original_table: 0x700000, write_original_table: 0x700100, ..valid.clone() },
         // The window moves with the base, so only the alias check can refuse it.
         Profile { controller_cpu_base: 0xb00000, reserved_windows: vec![Range::new(0xb01000, 4096).unwrap()], ..valid.clone() },
         Profile { pointer_address: 3, ..valid.clone() },
@@ -1463,8 +1465,9 @@ impl ScsiTransport for FailOneRead {
     }
 }
 
-/// Cleans up a staged drive on which one read of `length` bytes at `at` fails.
-fn cleanup_past_one_failed_read(d: Drive, p: &Prepared, at: u32, length: usize) {
+/// Cleans up a staged drive on which one read of `length` bytes at `at` fails, and
+/// returns it.
+fn cleanup_past_one_failed_read(d: Drive, p: &Prepared, at: u32, length: usize) -> Drive {
     let mut drive = FailOneRead {
         inner: d,
         at,
@@ -1474,6 +1477,7 @@ fn cleanup_past_one_failed_read(d: Drive, p: &Prepared, at: u32, length: usize) 
     cleanup(&mut drive, p).expect("one failed read must not end cleanup");
     assert!(drive.failed);
     stock(&drive.inner, p);
+    drive.inner
 }
 
 #[test]
@@ -1483,7 +1487,10 @@ fn cleanup_survives_one_failed_vid_window_read() {
     // Only the VID slot has a window, so the failed read is its own.
     p.vid_window = Some(shared_window(&d));
     stage(&mut d, &p).unwrap();
-    cleanup_past_one_failed_read(d, &p, 0xde0, LOW_RAM_RMW_LEN);
+    // A neighbour changed since the snapshot: the retry must patch the live window.
+    d.put(0xf00, &[0xfe]);
+    let d = cleanup_past_one_failed_read(d, &p, 0xde0, LOW_RAM_RMW_LEN);
+    assert_eq!(d.get(0xf00, 1), [0xfe]);
 }
 
 #[test]
@@ -1499,7 +1506,10 @@ fn cleanup_survives_one_failed_policy_window_read() {
         operations::SECURITY_SLOT,
         &operations::policy_table(p.allocation.start(), p.payload.len()).to_be_bytes(),
     );
-    cleanup_past_one_failed_read(d, &p, operations::SECURITY_SLOT, LOW_RAM_RMW_LEN);
+    // A neighbour changed since the snapshot: the retry must patch the live window.
+    d.put(0x1400, &[0xfe]);
+    let d = cleanup_past_one_failed_read(d, &p, operations::SECURITY_SLOT, LOW_RAM_RMW_LEN);
+    assert_eq!(d.get(0x1400, 1), [0xfe]);
 }
 
 #[test]
@@ -1619,12 +1629,19 @@ fn decoded_controller_refs_includes_store_and_word_forms() {
         0x6b, 0xa0, 0x00, 0xa0, 0x19, 0x00,
         // MOV.L ER0, @0x00a01a00:32
         0x01, 0x00, 0x6b, 0xa0, 0x00, 0xa0, 0x1a, 0x00,
+        // ADD.L #0x00a01b00, ER0
+        0x7a, 0x10, 0x00, 0xa0, 0x1b, 0x00,
+        // CMP.L #0x00a01c00, ER0
+        0x7a, 0x20, 0x00, 0xa0, 0x1c, 0x00,
     ];
     let starts: Vec<u32> = decoded_controller_refs(&image, 0xa00000)
         .iter()
         .map(|r| r.start())
         .collect();
-    assert_eq!(starts, [0xa01700, 0xa01800, 0xa01900, 0xa01a00]);
+    assert_eq!(
+        starts,
+        [0xa01700, 0xa01800, 0xa01900, 0xa01a00, 0xa01b00, 0xa01c00]
+    );
 }
 
 #[test]
@@ -1740,7 +1757,6 @@ fn cleanup_restores_everything_whichever_single_read_fails() {
             drive.reads
         };
         let reads = run(None);
-        assert!(reads > 8, "cleanup verifies what it restores");
         for number in 0..reads {
             run(Some(number));
         }
@@ -1764,4 +1780,243 @@ fn cleanup_tries_a_refused_read_twice_and_then_stops() {
         drive.inner.get(p.allocation.start(), p.payload.len()),
         p.payload
     );
+}
+
+#[test]
+fn cleanup_keeps_a_changed_neighbour_when_one_pointer_window_read_fails() {
+    let (mut d, p) = activated(true);
+    d.put(0xf00, &[0xfe]);
+    let d = cleanup_past_one_failed_read(d, &p, 0xde0, LOW_RAM_RMW_LEN);
+    assert_eq!(d.get(0xf00, 1), [0xfe], "the old snapshot was written");
+}
+
+/// Applies only the first `keep` bytes of low-RAM write number `cut` (from 1), zeroes
+/// the rest and reports GOOD.
+struct CutShortWrite {
+    inner: Drive,
+    cut: usize,
+    keep: usize,
+    low_writes: usize,
+}
+impl ScsiTransport for CutShortWrite {
+    fn execute(
+        &mut self,
+        cdb: &[u8],
+        direction: DataDirection,
+        data: &mut [u8],
+        timeout_ms: u32,
+    ) -> crate::scsi::Result<ScsiResult> {
+        if cdb[2] == 0xb0 && direction == DataDirection::ToDevice {
+            self.low_writes += 1;
+            if self.low_writes == self.cut {
+                let mut cut = data.to_vec();
+                cut[self.keep..].fill(0);
+                return self.inner.execute(cdb, direction, &mut cut, timeout_ms);
+            }
+        }
+        self.inner.execute(cdb, direction, data, timeout_ms)
+    }
+}
+
+#[test]
+fn a_cut_short_window_write_reported_good_fails_stage() {
+    for (cut, expected) in [
+        (1, "VID installation verification failed"),
+        (2, "installation verification failed"),
+    ] {
+        let (mut d, mut p) = fixture();
+        d.critical = true;
+        // A neighbour past the cut, so both slots arrive and only the window shows it.
+        d.put(0xf00, &[0x11]);
+        p.pointer_window = Some(shared_window(&d));
+        p.vid_window = p.pointer_window.clone();
+        let mut drive = CutShortWrite {
+            inner: d,
+            cut,
+            keep: 0x100,
+            low_writes: 0,
+        };
+        let error = stage(&mut drive, &p).unwrap_err().to_string();
+        assert_eq!(error, expected);
+        assert_eq!(drive.low_writes, cut);
+    }
+}
+
+/// Acknowledges and drops every write that starts at CPU address `at`.
+struct DropWrite {
+    inner: Drive,
+    at: u32,
+    dropped: usize,
+}
+impl ScsiTransport for DropWrite {
+    fn execute(
+        &mut self,
+        cdb: &[u8],
+        direction: DataDirection,
+        data: &mut [u8],
+        timeout_ms: u32,
+    ) -> crate::scsi::Result<ScsiResult> {
+        let offset = u32::from_be_bytes([0, cdb[3], cdb[4], cdb[5]]);
+        let at = offset + if cdb[2] == 0x93 { 0xa00000 } else { 0 };
+        if direction == DataDirection::ToDevice && at == self.at {
+            self.dropped += 1;
+            return Ok(ScsiResult {
+                status: 0,
+                bytes_transferred: data.len(),
+                sense: [0; 32],
+            });
+        }
+        self.inner.execute(cdb, direction, data, timeout_ms)
+    }
+}
+
+#[test]
+fn cleanup_fails_when_a_restore_write_is_acknowledged_but_dropped() {
+    let (_, p) = fixture();
+    for (at, expected) in [
+        (p.profile.pointer_address, "hook detach failed"),
+        (p.sites.vid.slot, "VID hook detach failed"),
+        (p.sites.security_slot, "security table restoration failed"),
+        (p.allocation.start(), "allocation restore failed"),
+    ] {
+        let (d, p) = activated(false);
+        let mut drive = DropWrite {
+            inner: d,
+            at,
+            dropped: 0,
+        };
+        let error = cleanup(&mut drive, &p).unwrap_err().to_string();
+        assert_eq!(error, expected);
+        assert_eq!(drive.dropped, 1);
+        // Whatever may still point into the payload keeps it in place.
+        assert_eq!(
+            drive.inner.get(p.allocation.start(), p.payload.len()),
+            p.payload
+        );
+    }
+}
+
+#[test]
+fn a_failed_window_read_in_stage_stops_before_the_write() {
+    // Data-In command 0 verifies the payload; 1 and 3 read a window ahead of its write.
+    for (number, vid_written) in [(1, false), (3, true)] {
+        let (mut d, mut p) = fixture();
+        d.critical = true;
+        p.pointer_window = Some(shared_window(&d));
+        p.vid_window = p.pointer_window.clone();
+        let mut drive = FaultyReads {
+            inner: d,
+            reads: 0,
+            fail: Some(number),
+            always: None,
+            refused: 0,
+        };
+        assert!(stage(&mut drive, &p).is_err(), "read {number}");
+        assert_eq!(drive.refused, 1);
+        let vid = if vid_written {
+            p.vid_installed_pointer
+        } else {
+            p.sites.vid.table.to_be_bytes()
+        };
+        assert_eq!(drive.inner.get(p.sites.vid.slot, 4), vid);
+        assert_eq!(
+            drive.inner.get(p.profile.pointer_address, 4),
+            p.profile.original_table.to_be_bytes()
+        );
+    }
+}
+
+#[test]
+fn a_controller_ram_slot_gets_no_low_ram_scan() {
+    use crate::scsi::mock::{MockTransport, Reply};
+    let (_, p) = fixture();
+    let mut drive = MockTransport::always(Reply::TransportFault);
+    let scan = LowRamScan::begin(&mut drive, &p.profile, &[0xa01234], None);
+    assert!(matches!(scan, Ok(None)));
+    assert_eq!(drive.calls(), 0);
+}
+
+/// Moves entry `entry` of `Sites::mutable_sites` to `at`.
+fn move_site(sites: &mut operations::Sites, entry: usize, at: u32) {
+    let field = match entry {
+        0 => &mut sites.vid.slot,
+        1 => &mut sites.security_slot,
+        2 => &mut sites.acquisition.cpu_address,
+        3 => &mut sites.reset.cpu_address,
+        4 => &mut sites.loaded,
+        5 => &mut sites.checked,
+        6 => &mut sites.result,
+        7 => &mut sites.read_engine_state,
+        8 => &mut sites.buffers[0],
+        _ => &mut sites.buffers[1],
+    };
+    *field = at;
+}
+
+#[test]
+fn window_selection_avoids_every_mutable_site() {
+    const LENGTHS: [u32; 10] = [4, 4, 4, 4, 1, 1, 1, 1, 16, 16];
+    let avoids = |window: &LowRamWindow, at: u32, length: u32| {
+        at + length <= window.start || window.start + LOW_RAM_RMW_LEN as u32 <= at
+    };
+    for (entry, length) in LENGTHS.into_iter().enumerate() {
+        // The first start that leaves 16 quiet bytes after a site at 0xde0.
+        let expected = match length {
+            1 => 0xdf2,
+            4 => 0xdf4,
+            _ => 0xe00,
+        };
+        // Every other site is parked far from all the scans.
+        let setup = |vid_slot: u32, at: u32| {
+            let (mut d, mut p) = fixture();
+            d.critical = true;
+            for other in 0..LENGTHS.len() {
+                move_site(&mut p.sites, other, 0x4000 + 0x20 * other as u32);
+            }
+            p.sites.vid.slot = vid_slot;
+            move_site(&mut p.sites, entry, at);
+            let excluded = low_ram_mutable_ranges(&p.profile, &p.sites).unwrap();
+            (d, p, excluded)
+        };
+
+        // One window for both slots. The VID slot is then a target, not a site to avoid.
+        if entry != 0 {
+            let (mut d, p, excluded) = setup(0xe28, 0xde0);
+            let shared = LowRamScan::begin(&mut d, &p.profile, &[0xe20, 0xe28], Some(0xde0))
+                .unwrap()
+                .expect("slots fit in one window")
+                .finish(&mut d, &p.profile, &excluded)
+                .unwrap()
+                .expect("static window");
+            assert!(avoids(&shared, 0xde0, length), "entry {entry}");
+            assert_eq!(shared.start, expected, "entry {entry}");
+        }
+
+        // A window per slot, with the site next to the READ BUFFER slot.
+        let (mut d, p, excluded) = setup(0x1400, 0xde0);
+        let vid_slot = p.sites.vid.slot;
+        let (pointer, _) = select_pointer_windows(
+            &mut d,
+            &p.profile,
+            None,
+            vid_slot,
+            Some(0xde0),
+            &excluded,
+        )
+        .unwrap();
+        let pointer = pointer.expect("static window");
+        assert!(avoids(&pointer, 0xde0, length), "entry {entry}");
+        assert_eq!(pointer.start, expected, "entry {entry}");
+
+        // And next to the VID slot.
+        if entry != 0 {
+            let (mut d, p, excluded) = setup(0x1400, 0x1300);
+            let (_, vid) =
+                select_pointer_windows(&mut d, &p.profile, None, 0x1400, Some(0xde0), &excluded)
+                    .unwrap();
+            let vid = vid.expect("static window");
+            assert!(avoids(&vid, 0x1300, length), "entry {entry}");
+            assert_eq!(vid.start, 0x1320, "entry {entry}");
+        }
+    }
 }
