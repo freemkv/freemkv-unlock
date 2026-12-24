@@ -2303,3 +2303,25 @@ fn low_ram_scan_excludes_a_byte_that_follows_the_transfer_length() {
         .expect("static window");
     assert!(window.start + LOW_RAM_RMW_LEN as u32 <= 0xf42);
 }
+
+#[test]
+fn a_detached_hook_still_lets_the_live_window_be_used() {
+    let (mut d, mut p) = fixture();
+    d.critical = true;
+    p.pointer_window = Some(shared_window(&d));
+    d.put(0xf00, &[0xfe]);
+    // The slot is stock, but its own read is refused, so it is restored to be safe.
+    let mut drive = FaultyReads {
+        inner: d,
+        reads: 0,
+        fail: None,
+        always: Some((0xe20, 4)),
+        refused: 0,
+    };
+    assert!(cleanup(&mut drive, &p).is_err());
+    assert_eq!(
+        drive.inner.get(0xf00, 1),
+        [0xfe],
+        "the old snapshot was written"
+    );
+}

@@ -187,7 +187,8 @@ pub trait Unlocker: Send + Sync {
     /// `Ok(None)`: not this unlocker's drive, no VID, a rejected handshake, a missing
     /// cert or the wrong disc kind (try the next). `Err(Transport)`: stop using this
     /// drive session, because the bus is dead, or the drive may have been left changed
-    /// and needs a power cycle. `&self`: stateless, returns what it learned.
+    /// and needs a power cycle. Nothing else is `Err`. `&self`: stateless, returns what it
+    /// learned.
     fn unlock(
         &self,
         scsi: &mut dyn ScsiTransport,
