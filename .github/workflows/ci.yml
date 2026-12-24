@@ -156,8 +156,8 @@ jobs:
   # coverage to 90% (not informational), so the Codecov status can go red. Only the
   # upload itself is tolerated (fail_ci_if_error is false). It is not wired into any
   # release gate. It mirrors the `test` job's environment — same pinned
-  # toolchain, ubuntu-latest, no `if:` so it runs on every branch and PR just
-  # as `test` does. `--locked` is intentionally omitted to match this crate's
+  # toolchain, ubuntu-latest, no `if:` of its own, so it runs whenever `test`
+  # does. `--locked` is intentionally omitted to match this crate's
   # policy (Cargo.lock is committed but --locked can't satisfy the path-patch layout).
   coverage:
     needs: resolve-msrv

@@ -796,6 +796,9 @@ mod hook {
     /// is enough: a struct starting further back cannot reach into a window.
     const LOW_RAM_SCAN_MARGIN: u32 = SENSE_EXCLUDE_AHEAD as u32;
     const _: () = assert!(CDB_EXCLUDE_AHEAD <= SENSE_EXCLUDE_AHEAD);
+    /// Quiet bytes beside a window that count towards its score; more do not help.
+    const QUIET_MARGIN_CAP: usize = 16;
+    const _: () = assert!(QUIET_MARGIN_CAP <= LOW_RAM_SCAN_MARGIN as usize);
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub(super) struct LowRamWindow {
@@ -977,11 +980,14 @@ mod hook {
             let off = (w - scan_start) as usize;
             if !excluded[off..off + LOW_RAM_RMW_LEN].iter().any(|&x| x) {
                 let mut left_margin = 0usize;
-                while left_margin < 16 && off > left_margin && !excluded[off - 1 - left_margin] {
+                while left_margin < QUIET_MARGIN_CAP
+                    && off > left_margin
+                    && !excluded[off - 1 - left_margin]
+                {
                     left_margin += 1;
                 }
                 let mut right_margin = 0usize;
-                while right_margin < 16
+                while right_margin < QUIET_MARGIN_CAP
                     && off + LOW_RAM_RMW_LEN + right_margin < len
                     && !excluded[off + LOW_RAM_RMW_LEN + right_margin]
                 {
@@ -1055,12 +1061,13 @@ mod hook {
         })
     }
 
-    /// Write 4 big-endian bytes to `slot` in low CPU RAM.
+    /// Write 4 big-endian bytes to a pointer `slot`, in low CPU RAM or controller RAM.
     ///
     /// With a verified 512-byte static `window`, reads the live window as `live_read`
     /// says, patches the 4 target bytes, writes all 512 bytes via `0x3B 02 B0` and
-    /// returns what was written. Without one, writes the 4 bytes and returns `None`.
-    fn write_low_ram_u32(
+    /// returns what was written. Without one, as for any controller RAM slot, writes the
+    /// 4 bytes and returns `None`.
+    fn write_slot_u32(
         connection: &mut dyn ScsiTransport,
         profile: &Profile,
         window: Option<&LowRamWindow>,
@@ -1107,7 +1114,7 @@ mod hook {
             block[offset..offset + 4].copy_from_slice(value);
             tracing::debug!(
                 target: "freemkv::disc",
-                phase = "renesas_low_ram_write",
+                phase = "renesas_slot_write",
                 step,
                 selector = "0xb0",
                 address = format_args!("{:#x}", slot),
@@ -1122,7 +1129,7 @@ mod hook {
         let (selector, _) = address(profile, slot, 4)?;
         tracing::debug!(
             target: "freemkv::disc",
-            phase = "renesas_low_ram_write",
+            phase = "renesas_slot_write",
             step,
             selector = format_args!("{selector:#x}"),
             address = format_args!("{:#x}", slot),
@@ -1246,11 +1253,11 @@ mod hook {
             space.cpu.start(),
             payload.len() as u32,
         )?;
+        // Preferred start: 0x40 below the slot. Only decides between equally good windows.
+        let preferred_ptr = Some(profile.pointer_address.saturating_sub(0x40));
         // Snapshot candidate 512-byte low-RAM RMW windows before the intervening
         // identity probe so Pass 2 proves every neighboring byte stayed invariant.
         // A resident hook is never written to, so it needs no windows.
-        // Only a tie-breaker between equally good windows.
-        let preferred_ptr = Some(profile.pointer_address.saturating_sub(0x40));
         let shared_pointer_scan = if existing {
             None
         } else {
@@ -1418,7 +1425,7 @@ mod hook {
                 len = p.pointer_window.as_ref().map_or(4, |w| w.baseline.len()),
                 "restoring READ BUFFER callback pointer"
             );
-            write_low_ram_u32(
+            write_slot_u32(
                 connection,
                 profile,
                 p.pointer_window.as_ref(),
@@ -1445,7 +1452,7 @@ mod hook {
                 len = p.vid_window.as_ref().map_or(4, |w| w.baseline.len()),
                 "restoring VID callback pointer"
             );
-            write_low_ram_u32(
+            write_slot_u32(
                 connection,
                 profile,
                 p.vid_window.as_ref(),
@@ -1691,7 +1698,7 @@ mod hook {
         );
         // Unused without a window.
         let vid_expected = p.vid_window.as_ref().map(|w| w.baseline.as_slice());
-        if let Some((win_start, written)) = write_low_ram_u32(
+        if let Some((win_start, written)) = write_slot_u32(
             connection,
             &p.profile,
             p.vid_window.as_ref(),
@@ -1728,7 +1735,7 @@ mod hook {
             len = p.pointer_window.as_ref().map_or(4, |w| w.baseline.len()),
             "staging Renesas READ BUFFER callback pointer"
         );
-        if let Some((win_start, written)) = write_low_ram_u32(
+        if let Some((win_start, written)) = write_slot_u32(
             connection,
             &p.profile,
             p.pointer_window.as_ref(),
@@ -1776,7 +1783,7 @@ mod hook {
                 len = p.security_window.as_ref().map_or(4, |w| w.baseline.len()),
                 "restoring security table pointer"
             );
-            write_low_ram_u32(
+            write_slot_u32(
                 connection,
                 &p.profile,
                 p.security_window.as_ref(),

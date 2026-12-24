@@ -201,7 +201,7 @@ pub trait Unlocker: Send + Sync {
 /// The shared "only `Transport` is fatal" rule every unlocker uses to turn its
 /// mechanism's `Result<Unlocked>` into the trait's outcome: success → `Some`,
 /// `Transport` → `Err(Transport)`, any other failure → `None` (fall through to the
-/// next unlocker). Written once here so the five unlockers stay identical in
+/// next unlocker). Written once here so the unlockers stay identical in
 /// error handling and differ only in their CDBs and checks.
 pub(crate) fn fallthrough(
     r: std::result::Result<Unlocked, UnlockError>,
