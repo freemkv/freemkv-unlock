@@ -481,7 +481,17 @@ mod hook {
         Ok(bytes)
     }
 
+    type ReadFn = fn(&mut dyn ScsiTransport, &Profile, u32, u32) -> Result<Vec<u8>>;
+
     fn guards(connection: &mut dyn ScsiTransport, profile: &Profile) -> Result<()> {
+        guards_read_by(connection, profile, read)
+    }
+
+    fn guards_read_by(
+        connection: &mut dyn ScsiTransport,
+        profile: &Profile,
+        read: ReadFn,
+    ) -> Result<()> {
         ensure!(!profile.guards.is_empty(), "runtime map guards required");
         for guard in &profile.guards {
             ensure!(
@@ -783,6 +793,7 @@ mod hook {
     /// Read past the outermost windows by the larger forward reach. The forward reach
     /// is enough: a struct starting further back cannot reach into a window.
     const LOW_RAM_SCAN_MARGIN: u32 = SENSE_EXCLUDE_AHEAD as u32;
+    const _: () = assert!(CDB_EXCLUDE_AHEAD <= SENSE_EXCLUDE_AHEAD);
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub(super) struct LowRamWindow {
@@ -1028,7 +1039,17 @@ mod hook {
         cpu: u32,
         length: u32,
     ) -> Result<Vec<u8>> {
-        read(connection, profile, cpu, length).or_else(|_| read(connection, profile, cpu, length))
+        read(connection, profile, cpu, length).or_else(|e| {
+            tracing::debug!(
+                target: "freemkv::disc",
+                phase = "renesas_cleanup_read_retry",
+                address = format_args!("{:#x}", cpu),
+                length,
+                error = %e,
+                "read refused; trying once more"
+            );
+            read(connection, profile, cpu, length)
+        })
     }
 
     /// Write 4 big-endian bytes to `slot` in low CPU RAM.
@@ -1094,14 +1115,15 @@ mod hook {
             return Ok(Some((win.start, block)));
         }
         let mut bytes = *value;
+        let (selector, _) = address(profile, slot, 4)?;
         tracing::debug!(
             target: "freemkv::disc",
             phase = "renesas_low_ram_write",
             step,
-            selector = "0xb0",
+            selector = format_args!("{selector:#x}"),
             address = format_args!("{:#x}", slot),
             len = bytes.len(),
-            "writing 4-byte low-RAM slot"
+            "writing a 4-byte slot"
         );
         memory(connection, profile, slot, &mut bytes, true)?;
         Ok(None)
@@ -1401,7 +1423,7 @@ mod hook {
                 "restore_rb_pointer",
             )?;
             ensure!(
-                read(connection, profile, profile.pointer_address, 4)? == pointer,
+                read_with_retry(connection, profile, profile.pointer_address, 4)? == pointer,
                 "hook detach failed"
             );
         }
@@ -1428,17 +1450,17 @@ mod hook {
                 "restore_vid_pointer",
             )?;
             ensure!(
-                read(connection, profile, p.sites.vid.slot, 4)? == vid_original,
+                read_with_retry(connection, profile, p.sites.vid.slot, 4)? == vid_original,
                 "VID hook detach failed"
             );
         }
         ensure!(
-            read(connection, profile, profile.write_pointer_address, 4)?
+            read_with_retry(connection, profile, profile.write_pointer_address, 4)?
                 == profile.write_original_table.to_be_bytes(),
             "independent restoration path changed"
         );
         // If nested execution did not restore its callback, do not free that payload.
-        guards(connection, profile)?;
+        guards_read_by(connection, profile, read_with_retry)?;
         restore_policy(connection, p)?;
         let mut original = p.original.clone();
         // As for the slots: bytes that cannot be read are restored, not assumed stock.
@@ -1466,7 +1488,7 @@ mod hook {
                 true,
             )?;
             ensure!(
-                read(
+                read_with_retry(
                     connection,
                     profile,
                     p.allocation.start(),
@@ -1759,7 +1781,7 @@ mod hook {
                 "restore_policy",
             )?;
             ensure!(
-                read(connection, &p.profile, p.sites.security_slot, 4)? == original,
+                read_with_retry(connection, &p.profile, p.sites.security_slot, 4)? == original,
                 "security table restoration failed"
             );
         }
