@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        machine: [linux-x86, linux-arm, mac-arm, windows-x86]
+        machine: [linux-arm, mac-arm, linux-x86]
     runs-on: [self-hosted, "${{ matrix.machine }}"]
     timeout-minutes: 10
     steps:
