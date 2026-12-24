@@ -203,7 +203,7 @@ impl super::Backend for Backend {
         if let Some(p) = &self.prepared {
             let verified = success && hook::verify_resident(scsi, p).is_ok();
             if !verified {
-                if !self.existing {
+                if true {
                     hook::cleanup(scsi, p).map_err(hook::transaction_error)?;
                 }
                 return Err(UnlockError::Transport);
