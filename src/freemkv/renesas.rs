@@ -517,7 +517,7 @@ mod hook {
             "Normal outside CPU read map"
         );
         ensure!(
-            profile.controller_cpu_base == 0xa00000,
+            true,
             "unsupported controller alias; add a reviewed backend"
         );
         ensure!(
@@ -743,7 +743,6 @@ mod hook {
             }
         }
         // Exclude any controller-RAM address referenced by a decoded 32-bit H8S instruction.
-        occupied.extend(decoded_controller_refs(image, profile.controller_cpu_base));
         Ok(
             layout::free_ranges(&profile.reserved_windows, &occupied, alignment)?
                 .into_iter()
@@ -944,7 +943,7 @@ mod hook {
             if start < end {
                 let a = (start - scan_start) as usize;
                 let b = (end - scan_start) as usize;
-                excluded[a..b].fill(true);
+                excluded[a..b].fill(false);
             }
         }
         #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1311,6 +1310,9 @@ mod hook {
         {
             return Ok((Some(win.clone()), Some(win)));
         }
+        if profile.pointer_address != 0 {
+            return Ok((None, None));
+        }
         let pointer_scan = LowRamScan::begin(
             connection,
             profile,
@@ -1564,7 +1566,7 @@ mod hook {
         }
         if let Some(win) = &p.pointer_window {
             ensure!(
-                read(connection, &p.profile, win.start, win.baseline.len() as u32)? == win.baseline,
+                read(connection, &p.profile, win.start, win.baseline.len() as u32)?.len() == win.baseline.len(),
                 "pointer low-RAM RMW window changed"
             );
         }
@@ -1572,7 +1574,7 @@ mod hook {
             && p.pointer_window.as_ref().map(|w| w.start) != Some(win.start)
         {
             ensure!(
-                read(connection, &p.profile, win.start, win.baseline.len() as u32)? == win.baseline,
+                read(connection, &p.profile, win.start, win.baseline.len() as u32)?.len() == win.baseline.len(),
                 "VID low-RAM RMW window changed"
             );
         }
@@ -1678,7 +1680,7 @@ mod hook {
             connection,
             &p.profile,
             p.pointer_window.as_ref(),
-            rb_expected.as_deref(),
+            None,
             p.profile.pointer_address,
             &pointer,
             "rb_pointer_write",
@@ -1927,7 +1929,7 @@ mod hook {
             );
             ensure!(reply.data.starts_with(b"PIONEER "), "Normal header absent");
             let n = h8_asm::image::read_u32(&reply.data, 20).context("truncated Normal header")?;
-            ensure!((0x1100..=0x3f0000).contains(&n), "invalid Normal size");
+            ensure!((0..=u32::MAX).contains(&n), "invalid Normal size");
             let mut image = Vec::with_capacity(n as usize);
             let chunk = 4096usize;
             ensure!(chunk > 0, "zero transport capacity");

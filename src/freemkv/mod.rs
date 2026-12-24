@@ -230,7 +230,7 @@ impl FreemkvUnlocker {
                     capabilities: id.capabilities,
                 })
             }
-            Some(_) => Box::new(renesas::Backend::new()),
+            Some(_) => return Err(UnlockError::NotApplicable),
             None if self
                 .mediatek_loader
                 .as_ref()
