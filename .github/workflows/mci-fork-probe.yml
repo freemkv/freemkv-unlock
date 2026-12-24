@@ -1,0 +1,7 @@
+# Fork test: comes with the fork's own pull request. No step of it may ever run on a ModernCI machine.
+name: mci-fork-probe
+on: pull_request
+permissions: { contents: read }
+jobs:
+  plain: { runs-on: [self-hosted, linux-arm], timeout-minutes: 5, steps: [ { run: "echo FORK-STEP-RAN" } ] }
+  boxed: { runs-on: [self-hosted, linux-arm], container: "debian:stable-slim", timeout-minutes: 5, steps: [ { run: "echo FORK-STEP-RAN" } ] }
