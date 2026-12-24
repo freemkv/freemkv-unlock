@@ -22,6 +22,8 @@ struct Drive {
     cancelled: bool,
     /// A foreign READ BUFFER hook answers reads, as a working one does.
     foreign_hook_works: bool,
+    /// A half-written READ BUFFER hook answers with wrong bytes instead of an error.
+    broken_hook_garbles: bool,
 }
 impl Drive {
     fn put(&mut self, at: u32, bytes: &[u8]) {
@@ -107,6 +109,14 @@ impl ScsiTransport for Drive {
                     && pointer != 0x5b754au32.to_be_bytes()
                     && pointer != 0xa01040u32.to_be_bytes()
                 {
+                    if self.broken_hook_garbles {
+                        data.fill(0xff);
+                        return Ok(ScsiResult {
+                            status: 0,
+                            bytes_transferred: data.len(),
+                            sense: [0; 32],
+                        });
+                    }
                     return Err(fault());
                 }
                 data.copy_from_slice(&self.get(at, data.len()));
@@ -2085,6 +2095,10 @@ fn a_change_after_prepare_is_refused_before_the_first_write() {
         (p.profile.write_pointer_address, "write ownership changed"),
         (p.sites.vid.slot, "VID hook ownership changed"),
         (p.allocation.start(), "allocation changed"),
+        (
+            p.sites.acquisition.cpu_address,
+            "runtime map changed at 0xa0a966",
+        ),
     ];
     let refusals = changes.map(|(at, _)| {
         let (mut d, p) = fixture();
@@ -2183,4 +2197,104 @@ fn cleanup_sends_nothing_when_staging_damaged_the_write_buffer_slot() {
             p.payload
         );
     }
+}
+
+#[test]
+fn an_unreadable_write_buffer_slot_does_not_stop_the_pointer_restores() {
+    let (d, p) = activated(false);
+    let mut drive = FaultyReads {
+        inner: d,
+        reads: 0,
+        fail: None,
+        always: Some((p.profile.write_pointer_address, 4)),
+        refused: 0,
+    };
+    assert!(cleanup(&mut drive, &p).is_err());
+    let d = drive.inner;
+    assert_eq!(d.get(0xe20, 4), p.profile.original_table.to_be_bytes());
+    assert_eq!(d.get(p.sites.vid.slot, 4), p.sites.vid.table.to_be_bytes());
+    assert_eq!(d.get(p.allocation.start(), p.payload.len()), p.payload);
+}
+
+#[test]
+fn one_refused_read_does_not_hide_a_damaged_write_buffer_slot() {
+    let (d, p) = activated(true);
+    let mut drive = FaultyReads {
+        inner: d,
+        reads: 0,
+        fail: Some(0),
+        always: None,
+        refused: 0,
+    };
+    drive.inner.put(p.profile.write_pointer_address, &[0; 4]);
+    let error = cleanup(&mut drive, &p).unwrap_err().to_string();
+    assert_eq!(error, "independent restoration path changed");
+    assert_eq!(
+        drive.inner.get(0xe20, 4),
+        p.installed_pointer,
+        "sent through the damaged callback"
+    );
+}
+
+#[test]
+fn a_half_written_hook_that_garbles_reads_is_still_restored() {
+    let (mut d, p) = activated(false);
+    d.broken_hook_garbles = true;
+    d.put(0xe20, &[0x00, 0xa0, 0x75, 0x4a]);
+    cleanup(&mut d, &p).unwrap();
+    stock(&d, &p);
+}
+
+#[test]
+fn cleanup_stops_when_the_vid_write_damaged_the_write_buffer_slot() {
+    let (mut d, mut p) = fixture();
+    d.critical = true;
+    // A VID slot below the WRITE BUFFER slot, so a cut write still restores it.
+    p.sites.vid.slot = 0xe10;
+    d.put(0xe10, &p.sites.vid.table.to_be_bytes());
+    p.pointer_window = Some(shared_window(&d));
+    p.vid_window = p.pointer_window.clone();
+    stage(&mut d, &p).unwrap();
+    d.put(
+        operations::SECURITY_SLOT,
+        &operations::policy_table(p.allocation.start(), p.payload.len()).to_be_bytes(),
+    );
+    let mut drive = CutShortWrite {
+        inner: d,
+        selector: 0xb0,
+        cut: 2,
+        keep: 0x44,
+        writes: 0,
+    };
+    let error = cleanup(&mut drive, &p).unwrap_err().to_string();
+    assert_eq!(error, "independent restoration path changed");
+    assert_eq!(drive.writes, 2);
+}
+
+#[test]
+fn low_ram_scan_excludes_a_byte_that_follows_the_transfer_length() {
+    /// Keeps the length of the running transfer at 0xf40, as firmware state does.
+    struct StoresLength(Drive);
+    impl ScsiTransport for StoresLength {
+        fn execute(
+            &mut self,
+            cdb: &[u8],
+            direction: DataDirection,
+            data: &mut [u8],
+            timeout_ms: u32,
+        ) -> crate::scsi::Result<ScsiResult> {
+            self.0.put(0xf40, &cdb[6..9]);
+            self.0.execute(cdb, direction, data, timeout_ms)
+        }
+    }
+    let (mut d, p) = fixture();
+    d.critical = true;
+    let mut drive = StoresLength(d);
+    let window = LowRamScan::begin(&mut drive, &p.profile, &[0xe20, 0xea4], Some(0xde0))
+        .unwrap()
+        .expect("slots fit in one window")
+        .finish(&mut drive, &p.profile, &[])
+        .unwrap()
+        .expect("static window");
+    assert!(window.start + LOW_RAM_RMW_LEN as u32 <= 0xf42);
 }
