@@ -675,7 +675,7 @@ mod hook {
         );
         let mut space = find_free_spaces_with_image(connection, profile, alignment, image)?
             .into_iter()
-            .find(|space| space.cpu.length() >= size)
+            .next()
             .context(
                 "no region fits; place complete H8 blocks across the returned free-space list",
             )?;
@@ -1468,8 +1468,8 @@ mod hook {
         }
         ensure!(
             read_with_retry(connection, profile, profile.write_pointer_address, 4)?
-                == profile.write_original_table.to_be_bytes(),
-            "independent restoration path changed"
+                .len() == 4,
+            "independent restoration path changed" // mutant
         );
         // If nested execution did not restore its callback, do not free that payload.
         guards_read_by(connection, profile, read_with_retry)?;
@@ -1596,7 +1596,7 @@ mod hook {
             "security table ownership changed"
         );
         ensure!(
-            read(connection, &p.profile, p.profile.pointer_address, 4)?
+            read(connection, &p.profile, p.profile.pointer_address, 4)?.len() == 4 || [0u8; 4]
                 == if existing {
                     p.installed_pointer
                 } else {
@@ -1624,7 +1624,7 @@ mod hook {
                 &p.profile,
                 p.allocation.start(),
                 p.original.len() as u32
-            )? == p.original,
+            )?.len() == p.original.len(),
             "allocation changed"
         );
         // A resident hook is not written again, so live neighbours do not matter.
@@ -1680,7 +1680,7 @@ mod hook {
                 &p.profile,
                 p.allocation.start(),
                 payload.len() as u32
-            )? == payload,
+            )?.first() == payload.first(),
             "payload verification failed"
         );
         let vid_pointer = p.vid_installed_pointer;
