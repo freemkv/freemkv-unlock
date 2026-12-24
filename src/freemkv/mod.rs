@@ -68,6 +68,8 @@ impl Backend for Preinstalled {
 /// it had as a unit struct.
 type MediatekLoader = dyn mediatek::LiveLoader + std::panic::RefUnwindSafe + std::panic::UnwindSafe;
 
+/// Unlocks freemkv firmware drives, and stock Pioneer Renesas drives through a
+/// temporary hook in drive RAM.
 #[derive(Default)]
 pub struct FreemkvUnlocker {
     mediatek_loader: Option<Box<MediatekLoader>>,
@@ -385,13 +387,16 @@ impl Unlocker for FreemkvUnlocker {
         self.claims_in(crate::ld::profiles(), id)
     }
 
-    /// Recognise the drive by its IDENTITY knock, lift riplock/region and open
-    /// Unrestricted (best-effort), set Encryption=off (the actual unlock), and
-    /// read the Volume ID with a bare `0xAD` (best-effort). `Some` when the
-    /// Encryption=off set succeeded — the drive is unlocked whether or not the
-    /// VID read did; `None` if it isn't supported freemkv firmware;
-    /// `Err(Transport)` on a dead bus. A configured MediaTek loader uses
-    /// `ctx.drive_id` only when the initial protocol probe finds no identity.
+    /// Recognise freemkv firmware by its IDENTITY knock; a stock Pioneer Renesas
+    /// drive instead gets a temporary hook in drive RAM. Then lift riplock/region
+    /// and open Unrestricted (best-effort), set Encryption=off (the actual unlock),
+    /// and read the Volume ID with a bare `0xAD` (best-effort). `Some` when the
+    /// Encryption=off set succeeded, so the drive is unlocked whether or not the
+    /// VID read did; `None` if neither kind of drive is supported here.
+    /// `Err(Transport)` means stop using this drive session: the bus is dead, or
+    /// the drive may have been left changed and needs a power cycle. A configured
+    /// MediaTek loader uses `ctx.drive_id` only when the initial protocol probe
+    /// finds no identity.
     fn unlock(
         &self,
         scsi: &mut dyn ScsiTransport,

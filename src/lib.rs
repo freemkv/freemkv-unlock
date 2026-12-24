@@ -144,8 +144,8 @@ impl std::fmt::Debug for Unlocked {
 }
 
 /// Why an unlock produced no usable result. Only `Transport` is a hard error
-/// (bus dead → consumer aborts); the rest mean "fall through to the next
-/// unlocker".
+/// (the consumer stops using the drive session); the rest mean "fall through to
+/// the next unlocker".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnlockError {
     /// This unlocker does not apply (wrong disc kind / no profile / no certs).
@@ -156,7 +156,8 @@ pub enum UnlockError {
     HandshakeRejected,
     /// Auth succeeded but no Volume ID could be read.
     VidUnavailable,
-    /// A genuine SCSI transport fault (bus dead). The consumer aborts.
+    /// Stop using this drive session: the bus is dead, or the drive may have been
+    /// left changed and needs a power cycle. The consumer aborts.
     Transport,
 }
 
@@ -185,10 +186,11 @@ pub trait Unlocker: Send + Sync {
     /// firmware handshake, AACS cert AKE, CSS auth):
     /// `Ok(Some(unlocked))` = this one unlocked it (read `vid`/`bus_key`, stop);
     /// `Ok(None)` = not this unlocker's drive (try the next); `Err(Transport)` =
-    /// dead bus (abort). Only a dead bus is `Err` — a missing VID, rejected
-    /// handshake, missing cert, or wrong disc kind all fall through as `Ok(None)`
-    /// (the VID inside `Unlocked` is best-effort). `&self`: stateless, returns
-    /// what it learned rather than stashing it.
+    /// stop using this drive session (abort): the bus is dead, or the drive may
+    /// have been left changed and needs a power cycle. Nothing else is `Err`: a
+    /// missing VID, rejected handshake, missing cert, or wrong disc kind all fall
+    /// through as `Ok(None)` (the VID inside `Unlocked` is best-effort). `&self`:
+    /// stateless, returns what it learned rather than stashing it.
     fn unlock(
         &self,
         scsi: &mut dyn ScsiTransport,
@@ -196,7 +198,7 @@ pub trait Unlocker: Send + Sync {
     ) -> std::result::Result<Option<Unlocked>, UnlockError>;
 }
 
-/// The shared "only a dead bus is fatal" rule every unlocker uses to turn its
+/// The shared "only `Transport` is fatal" rule every unlocker uses to turn its
 /// mechanism's `Result<Unlocked>` into the trait's outcome: success → `Some`, a
 /// dead bus → `Err(Transport)`, any other failure → `None` (fall through to the
 /// next unlocker). Written once here so the five unlockers stay identical in

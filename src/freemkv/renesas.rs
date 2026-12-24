@@ -660,7 +660,8 @@ mod hook {
         )
     }
 
-    /// Validate the live firmware and runtime guards, then select a reviewed reservation.
+    /// Check the image the caller holds against the profile, and the live runtime guards,
+    /// then select a reviewed reservation.
     fn find_free_space_with_image(
         connection: &mut dyn ScsiTransport,
         profile: &Profile,
@@ -693,7 +694,8 @@ mod hook {
         find_free_spaces_with_image(connection, profile, alignment, &image)
     }
 
-    /// All structurally available regions after live firmware/map checks.
+    /// All structurally available regions, after checking the image the caller holds
+    /// against the profile and the live runtime guards.
     fn find_free_spaces_with_image(
         connection: &mut dyn ScsiTransport,
         profile: &Profile,
@@ -917,8 +919,8 @@ mod hook {
                 excluded[i] = true;
             }
         }
-        // 2. Exclude any active CDB + command-state struct ([cdb-4 .. cdb+24)) and
-        //    fixed-format SCSI sense buffer ([sense-6 .. sense+32)) in either snapshot.
+        // 2. Exclude any active CDB + command-state struct (CDB_EXCLUDE_*) and
+        //    fixed-format SCSI sense buffer (SENSE_EXCLUDE_*) in either snapshot.
         for buf in [pass1, pass2] {
             for p in 0..len.saturating_sub(8) {
                 let is_cdb = (buf[p..p + 9] == pass1_cdb[..9])
@@ -1027,8 +1029,9 @@ mod hook {
         Stage(&'a [u8]),
         /// Restoring: patch whatever is live; a failed read is tried once more.
         Restore,
-        /// Restoring the READ BUFFER pointer: a failed read uses the prepare-time
-        /// snapshot, because the broken hook may be what breaks reads.
+        /// Restoring the READ BUFFER pointer: a failed read is tried once more, then
+        /// the prepare-time snapshot is used, because the broken hook may be what
+        /// breaks reads.
         RestoreReadBuffer,
     }
 
@@ -1087,8 +1090,8 @@ mod hook {
                     live
                 }
                 LiveRead::Restore => read_with_retry(connection, profile, win.start, length)?,
-                LiveRead::RestoreReadBuffer => read(connection, profile, win.start, length)
-                    .unwrap_or_else(|e| {
+                LiveRead::RestoreReadBuffer => {
+                    read_with_retry(connection, profile, win.start, length).unwrap_or_else(|e| {
                         tracing::warn!(
                             target: "freemkv::disc",
                             phase = "renesas_low_ram_cached_baseline",
@@ -1098,7 +1101,8 @@ mod hook {
                             "low-RAM window read failed; writing from the earlier snapshot"
                         );
                         win.baseline.clone()
-                    }),
+                    })
+                }
             };
             block[offset..offset + 4].copy_from_slice(value);
             tracing::debug!(
@@ -1245,6 +1249,7 @@ mod hook {
         // Snapshot candidate 512-byte low-RAM RMW windows before the intervening
         // identity probe so Pass 2 proves every neighboring byte stayed invariant.
         // A resident hook is never written to, so it needs no windows.
+        // Only a tie-breaker between equally good windows.
         let preferred_ptr = Some(profile.pointer_address.saturating_sub(0x40));
         let shared_pointer_scan = if existing {
             None
@@ -2344,7 +2349,7 @@ mod hook {
             let destination =
                 read_u32(image, at + 14).context("missing acquisition destination")?;
             ensure!(
-                (2..=0x7ff0).contains(&source)
+                (2..=LOW_RAM_END - 16).contains(&source)
                     && (CONTROLLER_RAM_BASE..=CONTROLLER_RAM_BASE + CONTROLLER_RAM_LEN - 16)
                         .contains(&destination)
                     && source.is_multiple_of(2)

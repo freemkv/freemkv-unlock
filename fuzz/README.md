@@ -7,6 +7,7 @@ Run on an EC2 worker:
 cargo +nightly fuzz run parsers -- -max_total_time=600 -timeout=10 -rss_limit_mb=4096 -max_len=65536
 ```
 
-Keep the source SHA, toolchain, corpus hashes, logs and crash artifacts with each
-run. Minimize a failure and add a regression test before fixing the product code.
+Keep the source SHA, toolchain, `fuzz/Cargo.lock` (not committed), corpus hashes,
+logs and crash artifacts with each run. Minimize a failure and add a regression test
+before fixing the product code.
 Generated corpus and artifacts remain outside the committed source.

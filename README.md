@@ -13,7 +13,8 @@ job and belongs to the consumer.
 This crate defines the `Unlocker` trait and a generic SCSI transport trait
 (`ScsiTransport`), and holds the self-contained unlockers:
 
-- `FreemkvUnlocker`: freemkv firmware drives.
+- `FreemkvUnlocker`: freemkv firmware drives, and stock Pioneer Renesas drives
+  through a temporary hook in drive RAM.
 - `LdUnlocker`: drives with a LibreDrive profile (see License below).
 - `AacsUnlocker`: the AACS host-certificate handshake. It is built with the
   host certificates it should use.
@@ -28,7 +29,8 @@ the SCSI layer.
 use freemkv_unlock::{FreemkvUnlocker, LdUnlocker, UnlockCtx, UnlockError, Unlocker};
 
 // Try each unlocker until one claims the drive. `Ok(None)` means "not this
-// unlocker's drive", so move on. Only a dead bus is an error.
+// unlocker's drive", so move on. `Err` means stop using this drive session: the
+// bus is dead, or the drive may have been left changed and needs a power cycle.
 let ctx = UnlockCtx::new(&drive_id, disc_kind);
 let chain: [&dyn Unlocker; 2] = [&FreemkvUnlocker::new(), &LdUnlocker::new()];
 for u in chain {
