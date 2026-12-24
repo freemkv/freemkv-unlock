@@ -14,7 +14,7 @@ This crate defines the `Unlocker` trait and a generic SCSI transport trait
 (`ScsiTransport`), and holds the self-contained unlockers:
 
 - `FreemkvUnlocker`: freemkv firmware drives, and stock Pioneer Renesas drives
-  through a temporary hook in drive RAM.
+  through a hook in drive RAM that lasts until a power cycle.
 - `LdUnlocker`: drives with a LibreDrive profile (see License below).
 - `AacsUnlocker`: the AACS host-certificate handshake. It is built with the
   host certificates it should use.

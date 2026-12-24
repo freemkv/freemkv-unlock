@@ -1888,11 +1888,13 @@ fn cleanup_fails_when_a_restore_write_is_acknowledged_but_dropped() {
         let error = cleanup(&mut drive, &p).unwrap_err().to_string();
         assert_eq!(error, expected);
         assert_eq!(drive.dropped, 1);
-        // Whatever may still point into the payload keeps it in place.
-        assert_eq!(
-            drive.inner.get(p.allocation.start(), p.payload.len()),
-            p.payload
-        );
+        // While a slot may still point into the payload, the payload stays.
+        if at != p.allocation.start() {
+            assert_eq!(
+                drive.inner.get(p.allocation.start(), p.payload.len()),
+                p.payload
+            );
+        }
     }
 }
 
@@ -2018,5 +2020,32 @@ fn window_selection_avoids_every_mutable_site() {
             assert!(avoids(&vid, 0x1300, length), "entry {entry}");
             assert_eq!(vid.start, 0x1320, "entry {entry}");
         }
+    }
+}
+
+#[test]
+fn a_window_read_refused_twice_never_restores_from_the_snapshot() {
+    // Only the READ BUFFER pointer may be restored from the snapshot.
+    for (security, start) in [(false, 0xde0), (true, operations::SECURITY_SLOT)] {
+        let (mut d, mut p) = activated(true);
+        p.pointer_window = None;
+        if security {
+            p.vid_window = None;
+        }
+        d.put(start + 0x100, &[0xfe]);
+        let mut drive = FaultyReads {
+            inner: d,
+            reads: 0,
+            fail: None,
+            always: Some((start, LOW_RAM_RMW_LEN)),
+            refused: 0,
+        };
+        assert!(cleanup(&mut drive, &p).is_err());
+        assert_eq!(drive.refused, 2);
+        assert_eq!(drive.inner.get(start + 0x100, 1), [0xfe]);
+        assert_eq!(
+            drive.inner.get(p.allocation.start(), p.payload.len()),
+            p.payload
+        );
     }
 }
