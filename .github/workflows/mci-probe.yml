@@ -1,0 +1,17 @@
+# Temporary: does each ModernCI machine type take a job? Only this branch runs it.
+name: mci-probe
+on:
+  push:
+    branches: [mci/runner-probe]
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [linux-x86, linux-arm, mac-arm, windows-x86]
+    runs-on: [self-hosted, "${{ matrix.machine }}"]
+    timeout-minutes: 10
+    steps:
+      - run: hostname
