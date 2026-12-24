@@ -687,7 +687,8 @@ fn free_space_search_rejects_invalid_payloads_and_unbound_live_images() {
     profile.reserved_windows = vec![Range::new(0xa01000, 4096).unwrap()];
     let mut drive = MockTransport::always(Reply::good(vec![0; 4096]));
     for size in [0, MAX_PAYLOAD as u32 + 1] {
-        assert!(find_free_space_with_image(&mut drive, &profile, size, 4, &[]).is_err());
+        let error = find_free_space_with_image(&mut drive, &profile, size, 4, &[]).unwrap_err();
+        assert_eq!(error.to_string(), "invalid payload size");
     }
     assert_eq!(drive.calls(), 0);
     assert!(find_free_spaces(&mut drive, &profile, 4).unwrap_err().to_string().contains("does not match its profile"));
@@ -1668,4 +1669,99 @@ fn damage_check_counts_changed_neighbours_but_not_the_slots() {
         live[at] = 1;
     }
     assert_eq!(changed_neighbours(&window, &live, &[0xe20]), 3);
+}
+
+/// Fails read number `fail` (counting every Data-In command from 0) once, or every read
+/// of `always` bytes at that address.
+struct FaultyReads {
+    inner: Drive,
+    reads: usize,
+    fail: Option<usize>,
+    always: Option<(u32, usize)>,
+    refused: usize,
+}
+impl ScsiTransport for FaultyReads {
+    fn execute(
+        &mut self,
+        cdb: &[u8],
+        direction: DataDirection,
+        data: &mut [u8],
+        timeout_ms: u32,
+    ) -> crate::scsi::Result<ScsiResult> {
+        if direction == DataDirection::FromDevice {
+            let offset = u32::from_be_bytes([0, cdb[3], cdb[4], cdb[5]]);
+            let at = offset + if cdb[2] == 0x93 { 0xa00000 } else { 0 };
+            let number = self.reads;
+            self.reads += 1;
+            if self.fail == Some(number) || self.always == Some((at, data.len())) {
+                self.refused += 1;
+                return Err(fault());
+            }
+        }
+        self.inner.execute(cdb, direction, data, timeout_ms)
+    }
+}
+
+/// A drive with the hook staged and its security policy installed, with or without windows.
+fn activated(windows: bool) -> (Drive, Prepared) {
+    let (mut d, mut p) = fixture();
+    d.critical = true;
+    if windows {
+        p.pointer_window = Some(shared_window(&d));
+        p.vid_window = p.pointer_window.clone();
+        p.security_window = Some(LowRamWindow {
+            start: operations::SECURITY_SLOT,
+            baseline: d.get(operations::SECURITY_SLOT, LOW_RAM_RMW_LEN),
+        });
+    }
+    stage(&mut d, &p).unwrap();
+    d.put(
+        operations::SECURITY_SLOT,
+        &operations::policy_table(p.allocation.start(), p.payload.len()).to_be_bytes(),
+    );
+    (d, p)
+}
+
+#[test]
+fn cleanup_restores_everything_whichever_single_read_fails() {
+    for windows in [false, true] {
+        let run = |fail: Option<usize>| {
+            let (d, p) = activated(windows);
+            let mut drive = FaultyReads {
+                inner: d,
+                reads: 0,
+                fail,
+                always: None,
+                refused: 0,
+            };
+            let result = cleanup(&mut drive, &p);
+            assert!(result.is_ok(), "windows {windows}, read {fail:?}: {result:?}");
+            stock(&drive.inner, &p);
+            drive.reads
+        };
+        let reads = run(None);
+        assert!(reads > 8, "cleanup verifies what it restores");
+        for number in 0..reads {
+            run(Some(number));
+        }
+    }
+}
+
+#[test]
+fn cleanup_tries_a_refused_read_twice_and_then_stops() {
+    let (d, p) = activated(false);
+    let mut drive = FaultyReads {
+        inner: d,
+        reads: 0,
+        fail: None,
+        always: Some((operations::SECURITY_SLOT, 4)),
+        refused: 0,
+    };
+    assert!(cleanup(&mut drive, &p).is_err());
+    assert_eq!(drive.refused, 2);
+    // The policy may still point into the payload, so the payload stays.
+    assert_eq!(
+        drive.inner.get(p.allocation.start(), p.payload.len()),
+        p.payload
+    );
 }
