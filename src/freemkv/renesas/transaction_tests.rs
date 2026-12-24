@@ -2157,3 +2157,30 @@ fn cleanup_stops_when_the_policy_write_damaged_the_write_buffer_slot() {
         p.payload
     );
 }
+
+#[test]
+fn cleanup_sends_nothing_when_staging_damaged_the_write_buffer_slot() {
+    // Either pointer write arrives up to 0xe24, so the slot after it is lost.
+    for cut in [1, 2] {
+        let (mut d, mut p) = fixture();
+        d.critical = true;
+        p.pointer_window = Some(shared_window(&d));
+        p.vid_window = p.pointer_window.clone();
+        let mut drive = CutShortWrite {
+            inner: d,
+            selector: 0xb0,
+            cut,
+            keep: 0x44,
+            writes: 0,
+        };
+        assert!(stage(&mut drive, &p).is_err());
+        assert_eq!(drive.writes, cut);
+        let error = cleanup(&mut drive, &p).unwrap_err().to_string();
+        assert_eq!(error, "independent restoration path changed");
+        assert_eq!(drive.writes, cut, "sent through the damaged callback");
+        assert_eq!(
+            drive.inner.get(p.allocation.start(), p.payload.len()),
+            p.payload
+        );
+    }
+}
