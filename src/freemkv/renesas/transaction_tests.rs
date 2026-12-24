@@ -20,6 +20,8 @@ struct Drive {
     fail_vid_detach: bool,
     cancel: bool,
     cancelled: bool,
+    /// A foreign READ BUFFER hook answers reads, as a working one does.
+    foreign_hook_works: bool,
 }
 impl Drive {
     fn put(&mut self, at: u32, bytes: &[u8]) {
@@ -101,7 +103,10 @@ impl ScsiTransport for Drive {
                 self.put(at, data);
             } else {
                 let pointer = self.get(0xe20, 4);
-                if pointer != 0x5b754au32.to_be_bytes() && pointer != 0xa01040u32.to_be_bytes() {
+                if !self.foreign_hook_works
+                    && pointer != 0x5b754au32.to_be_bytes()
+                    && pointer != 0xa01040u32.to_be_bytes()
+                {
                     return Err(fault());
                 }
                 data.copy_from_slice(&self.get(at, data.len()));
@@ -268,6 +273,7 @@ fn dangling_nested_callback_keeps_payload_allocated_and_aborts() {
 #[test]
 fn ownership_change_aborts_before_writes() {
     let (mut d, p) = fixture();
+    d.foreign_hook_works = true;
     d.put(0xe20, &0x123456u32.to_be_bytes());
     assert!(finish(&mut d, &p).is_err());
     assert_eq!(d.activations, 0);
@@ -1790,13 +1796,14 @@ fn cleanup_keeps_a_changed_neighbour_when_one_pointer_window_read_fails() {
     assert_eq!(d.get(0xf00, 1), [0xfe], "the old snapshot was written");
 }
 
-/// Applies only the first `keep` bytes of low-RAM write number `cut` (from 1), zeroes
+/// Applies only the first `keep` bytes of write number `cut` (from 1) to `selector`, zeroes
 /// the rest and reports GOOD.
 struct CutShortWrite {
     inner: Drive,
+    selector: u8,
     cut: usize,
     keep: usize,
-    low_writes: usize,
+    writes: usize,
 }
 impl ScsiTransport for CutShortWrite {
     fn execute(
@@ -1806,9 +1813,9 @@ impl ScsiTransport for CutShortWrite {
         data: &mut [u8],
         timeout_ms: u32,
     ) -> crate::scsi::Result<ScsiResult> {
-        if cdb[2] == 0xb0 && direction == DataDirection::ToDevice {
-            self.low_writes += 1;
-            if self.low_writes == self.cut {
+        if cdb[2] == self.selector && direction == DataDirection::ToDevice {
+            self.writes += 1;
+            if self.writes == self.cut {
                 let mut cut = data.to_vec();
                 cut[self.keep..].fill(0);
                 return self.inner.execute(cdb, direction, &mut cut, timeout_ms);
@@ -1832,13 +1839,14 @@ fn a_cut_short_window_write_reported_good_fails_stage() {
         p.vid_window = p.pointer_window.clone();
         let mut drive = CutShortWrite {
             inner: d,
+            selector: 0xb0,
             cut,
             keep: 0x100,
-            low_writes: 0,
+            writes: 0,
         };
         let error = stage(&mut drive, &p).unwrap_err().to_string();
         assert_eq!(error, expected);
-        assert_eq!(drive.low_writes, cut);
+        assert_eq!(drive.writes, cut);
     }
 }
 
@@ -2048,4 +2056,76 @@ fn a_window_read_refused_twice_never_restores_from_the_snapshot() {
             p.payload
         );
     }
+}
+
+#[test]
+fn a_cut_short_payload_upload_reported_good_leaves_both_slots_stock() {
+    let (mut d, p) = fixture();
+    d.critical = true;
+    let mut drive = CutShortWrite {
+        inner: d,
+        selector: 0x93,
+        cut: 1,
+        keep: 1000,
+        writes: 0,
+    };
+    let error = stage(&mut drive, &p).unwrap_err().to_string();
+    assert_eq!(error, "payload verification failed");
+    let d = drive.inner;
+    assert_eq!(d.get(0xe20, 4), p.profile.original_table.to_be_bytes());
+    assert_eq!(d.get(p.sites.vid.slot, 4), p.sites.vid.table.to_be_bytes());
+}
+
+#[test]
+fn a_change_after_prepare_is_refused_before_the_first_write() {
+    let (_, p) = fixture();
+    let changes = [
+        (p.sites.security_slot, "security table ownership changed"),
+        (p.profile.pointer_address, "hook ownership changed"),
+        (p.profile.write_pointer_address, "write ownership changed"),
+        (p.sites.vid.slot, "VID hook ownership changed"),
+        (p.allocation.start(), "allocation changed"),
+    ];
+    let refusals = changes.map(|(at, _)| {
+        let (mut d, p) = fixture();
+        d.critical = true;
+        d.foreign_hook_works = true;
+        d.put(at, &0x12345678u32.to_be_bytes());
+        check_prepared(&mut d, &p, false).map_err(|e| e.to_string())
+    });
+    assert_eq!(refusals, changes.map(|(_, why)| Err(why.to_string())));
+}
+
+#[test]
+fn cleanup_stops_when_its_own_write_damaged_the_write_buffer_slot() {
+    let (d, p) = activated(true);
+    let mut drive = CutShortWrite {
+        inner: d,
+        selector: 0xb0,
+        cut: 1,
+        // The window starts at 0xde0: 0xe20..0xe24 arrives, 0xe24 does not.
+        keep: 0x44,
+        writes: 0,
+    };
+    let error = cleanup(&mut drive, &p).unwrap_err().to_string();
+    assert_eq!(error, "independent restoration path changed");
+    assert_eq!(
+        drive.inner.get(p.allocation.start(), p.payload.len()),
+        p.payload
+    );
+}
+
+#[test]
+fn placement_skips_a_region_too_small_for_the_payload() {
+    use crate::scsi::mock::{MockTransport, Reply};
+    let mut image = synthetic_normal();
+    // MOV.L #0x00a00200:32, ER0 leaves only 0xe0 bytes before the reference.
+    image[0x940..0x946].copy_from_slice(&[0x7a, 0x00, 0x00, 0xa0, 0x02, 0x00]);
+    let profile = discovery::profile(&image).unwrap();
+    let mut drive = MockTransport::always(Reply::good(vec![0xa5; 2]));
+    let space = find_free_space_with_image(&mut drive, &profile, 1024, 4, &image).unwrap();
+    assert_eq!(
+        (space.cpu.start(), space.cpu.length()),
+        (0xa00204, 1024)
+    );
 }
