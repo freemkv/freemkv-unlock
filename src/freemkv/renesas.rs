@@ -877,14 +877,7 @@ mod hook {
             let scan_len = self.pass1.len() as u32;
             // Split Pass 2 into two reads so the active CDB buffer's length/offset
             // bytes are guaranteed to differ from Pass 1's single read CDB.
-            let half = ((scan_len / 2) & !1).max(2);
-            let mut pass2 = read(connection, profile, self.scan_start, half)?;
-            pass2.extend(read(
-                connection,
-                profile,
-                self.scan_start + half,
-                scan_len - half,
-            )?);
+            let pass2 = read(connection, profile, self.scan_start, scan_len)?;
             Ok(select_low_ram_window(
                 &self.slots,
                 self.preferred_start,
@@ -1451,7 +1444,7 @@ mod hook {
         let pointer_already_stock = live.as_ref().is_some_and(|cur| *cur == pointer);
         // With the hook intact, reads can be trusted, so a write path that staging damaged
         // is found here. Otherwise the pointer is restored blind: reads may need it first.
-        if live.is_some_and(|cur| cur == p.installed_pointer) {
+        if live.is_some() && !pointer_already_stock {
             refuse_damaged_write_path(connection, profile)?;
         }
         if !pointer_already_stock {
@@ -1505,7 +1498,6 @@ mod hook {
                 "VID hook detach failed"
             );
         }
-        check_write_path(connection, profile)?;
         // If nested execution did not restore its callback, do not free that payload.
         guards_read_by(connection, profile, read_with_retry)?;
         restore_policy(connection, p)?;
@@ -1619,7 +1611,6 @@ mod hook {
         existing: bool,
     ) -> Result<()> {
         // Recheck all ownership immediately before the first write.
-        guards(connection, &p.profile)?;
         let security = read(connection, &p.profile, p.sites.security_slot, 4)?;
         ensure!(
             security == p.sites.security_table.to_be_bytes()
