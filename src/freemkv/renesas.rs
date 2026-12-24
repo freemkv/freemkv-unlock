@@ -1089,7 +1089,7 @@ mod hook {
                     );
                     live
                 }
-                LiveRead::Restore => read_with_retry(connection, profile, win.start, length)?,
+                LiveRead::Restore => read_with_retry(connection, profile, win.start, length).unwrap_or_else(|_| win.baseline.clone()),
                 LiveRead::RestoreReadBuffer => {
                     read_with_retry(connection, profile, win.start, length).unwrap_or_else(|e| {
                         tracing::warn!(
