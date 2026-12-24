@@ -244,7 +244,11 @@ mod hook {
     const MAX_PAYLOAD: usize = 65536;
     /// End of the low CPU RAM that holds the firmware's objects and state.
     const LOW_RAM_END: u32 = 0x8000;
+    /// CPU address at which the controller RAM appears.
+    const CONTROLLER_RAM_BASE: u32 = 0x00a0_0000;
     const CONTROLLER_RAM_LEN: u32 = 0x400000;
+    /// USB-SATA bridges reject Data-Out transfers that are not a multiple of this.
+    const BRIDGE_DATA_OUT_GRANULARITY: usize = 512;
 
     pub fn sha256(bytes: &[u8]) -> String {
         Sha256::digest(bytes)
@@ -425,7 +429,9 @@ mod hook {
     fn writable_ram(cpu: u32, length: u32) -> bool {
         length != 0
             && cpu.checked_add(length).is_some_and(|end| {
-                (cpu > 0 && end <= LOW_RAM_END) || (cpu >= 0xa00000 && end <= 0xe00000)
+                (cpu > 0 && end <= LOW_RAM_END)
+                    || (cpu >= CONTROLLER_RAM_BASE
+                        && end <= CONTROLLER_RAM_BASE + CONTROLLER_RAM_LEN)
             })
     }
 
@@ -517,7 +523,7 @@ mod hook {
             "Normal outside CPU read map"
         );
         ensure!(
-            profile.controller_cpu_base == 0xa00000,
+            profile.controller_cpu_base == CONTROLLER_RAM_BASE,
             "unsupported controller alias; add a reviewed backend"
         );
         ensure!(
@@ -632,29 +638,31 @@ mod hook {
         refs
     }
 
-    /// Validate the live firmware and runtime guards, then select a reviewed reservation.
+    /// The Normal image a profile describes, for tests that do not already hold it.
     #[cfg(test)]
-    pub fn find_free_space(
-        connection: &mut dyn ScsiTransport,
-        profile: &Profile,
-        size: u32,
-        alignment: u32,
-    ) -> Result<FreeSpace> {
-        find_free_space_with_image(connection, profile, size, alignment, None)
+    fn read_image(connection: &mut dyn ScsiTransport, profile: &Profile) -> Result<Vec<u8>> {
+        validate(profile)?;
+        read(
+            connection,
+            profile,
+            profile.normal_address,
+            profile.normal_length,
+        )
     }
 
+    /// Validate the live firmware and runtime guards, then select a reviewed reservation.
     fn find_free_space_with_image(
         connection: &mut dyn ScsiTransport,
         profile: &Profile,
         size: u32,
         alignment: u32,
-        cached_image: Option<&[u8]>,
+        image: &[u8],
     ) -> Result<FreeSpace> {
         ensure!(
             size > 0 && size as usize <= MAX_PAYLOAD,
             "invalid payload size"
         );
-        let mut space = find_free_spaces_with_image(connection, profile, alignment, cached_image)?
+        let mut space = find_free_spaces_with_image(connection, profile, alignment, image)?
             .into_iter()
             .find(|space| space.cpu.length() >= size)
             .context(
@@ -665,36 +673,24 @@ mod hook {
         Ok(space)
     }
 
-    /// All structurally available regions after live firmware/map checks.
     #[cfg(test)]
     pub fn find_free_spaces(
         connection: &mut dyn ScsiTransport,
         profile: &Profile,
         alignment: u32,
     ) -> Result<Vec<FreeSpace>> {
-        find_free_spaces_with_image(connection, profile, alignment, None)
+        let image = read_image(connection, profile)?;
+        find_free_spaces_with_image(connection, profile, alignment, &image)
     }
 
+    /// All structurally available regions after live firmware/map checks.
     fn find_free_spaces_with_image(
         connection: &mut dyn ScsiTransport,
         profile: &Profile,
         alignment: u32,
-        cached_image: Option<&[u8]>,
+        image: &[u8],
     ) -> Result<Vec<FreeSpace>> {
         validate(profile)?;
-        let owned_image;
-        let image: &[u8] = match cached_image {
-            Some(img) => img,
-            None => {
-                owned_image = read(
-                    connection,
-                    profile,
-                    profile.normal_address,
-                    profile.normal_length,
-                )?;
-                &owned_image
-            }
-        };
         // prepare() passes the image it loaded, on purpose: it is not read a second time.
         ensure!(
             sha256(image) == profile.normal_sha256,
@@ -777,10 +773,16 @@ mod hook {
     /// 512-byte sector-sized low-RAM window for `0x3B 02 B0` read-modify-write pointer
     /// updates, avoiding non-512-byte `WRITE BUFFER` Data-Out transfers that wedge
     /// USB-SATA bridge Bulk-Out / SATA DMA state machines.
-    const LOW_RAM_RMW_LEN: usize = 512;
-    /// Read past the outermost windows, so a CDB or sense struct that straddles one
-    /// is still seen. At least the widest exclusion around such a struct.
-    const LOW_RAM_SCAN_MARGIN: u32 = 32;
+    const LOW_RAM_RMW_LEN: usize = BRIDGE_DATA_OUT_GRANULARITY;
+    /// Excluded around a CDB and its command state: `[cdb - BEHIND, cdb + AHEAD)`.
+    const CDB_EXCLUDE_BEHIND: usize = 4;
+    const CDB_EXCLUDE_AHEAD: usize = 24;
+    /// Excluded around a sense buffer: `[sense - BEHIND, sense + AHEAD)`.
+    const SENSE_EXCLUDE_BEHIND: usize = 6;
+    const SENSE_EXCLUDE_AHEAD: usize = 32;
+    /// Read past the outermost windows by the larger forward reach. The forward reach
+    /// is enough: a struct starting further back cannot reach into a window.
+    const LOW_RAM_SCAN_MARGIN: u32 = SENSE_EXCLUDE_AHEAD as u32;
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub(super) struct LowRamWindow {
@@ -915,7 +917,8 @@ mod hook {
                         && buf[p + 2] == 0xb0
                         && buf[p + 9] == 0x00);
                 if is_cdb {
-                    for slot in &mut excluded[p.saturating_sub(4)..(p + 24).min(len)] {
+                    let from = p.saturating_sub(CDB_EXCLUDE_BEHIND);
+                    for slot in &mut excluded[from..(p + CDB_EXCLUDE_AHEAD).min(len)] {
                         *slot = true;
                     }
                 }
@@ -926,7 +929,8 @@ mod hook {
                     && buf[p + 1] == 0x00
                     && matches!(buf[p + 7], 0x0a | 0x0e | 0x12)
                 {
-                    for slot in &mut excluded[p.saturating_sub(6)..(p + 32).min(len)] {
+                    let from = p.saturating_sub(SENSE_EXCLUDE_BEHIND);
+                    for slot in &mut excluded[from..(p + SENSE_EXCLUDE_AHEAD).min(len)] {
                         *slot = true;
                     }
                 }
@@ -949,7 +953,6 @@ mod hook {
         }
         #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
         struct WindowScore {
-            has_margin: bool,
             min_margin: usize,
             neg_dist: std::cmp::Reverse<u32>,
             align16: bool,
@@ -974,7 +977,6 @@ mod hook {
                 let min_margin = left_margin.min(right_margin);
                 let dist = preferred_start.map_or(0, |pref| w.abs_diff(pref));
                 let score = WindowScore {
-                    has_margin: min_margin >= 4,
                     min_margin,
                     neg_dist: std::cmp::Reverse(dist),
                     align16: w.is_multiple_of(16),
@@ -1007,22 +1009,41 @@ mod hook {
         Ok(ranges)
     }
 
+    /// What the live 512-byte window read ahead of a slot write is for.
+    #[derive(Clone, Copy)]
+    enum LiveRead<'a> {
+        /// Staging: the window must equal these bytes; a failed read is an error.
+        Stage(&'a [u8]),
+        /// Restoring: patch whatever is live; a failed read is tried once more.
+        Restore,
+        /// Restoring the READ BUFFER pointer: a failed read uses the prepare-time
+        /// snapshot, because the broken hook may be what breaks reads.
+        RestoreReadBuffer,
+    }
+
+    /// A read that cleanup depends on: two attempts at most, with no pause.
+    fn read_with_retry(
+        connection: &mut dyn ScsiTransport,
+        profile: &Profile,
+        cpu: u32,
+        length: u32,
+    ) -> Result<Vec<u8>> {
+        read(connection, profile, cpu, length).or_else(|_| read(connection, profile, cpu, length))
+    }
+
     /// Write 4 big-endian bytes to `slot` in low CPU RAM.
     ///
-    /// When a verified 512-byte static `window` is provided, reads the live 512-byte
-    /// window, checks `expected_live` if supplied, patches only the 4 target bytes,
-    /// writes all 512 bytes via `0x3B 02 B0`, and returns the written 512-byte buffer
-    /// (or `None` when using the 4-byte fallback path).
-    #[allow(clippy::too_many_arguments)]
+    /// With a verified 512-byte static `window`, reads the live window as `live_read`
+    /// says, patches the 4 target bytes, writes all 512 bytes via `0x3B 02 B0` and
+    /// returns what was written. Without one, writes the 4 bytes and returns `None`.
     fn write_low_ram_u32(
         connection: &mut dyn ScsiTransport,
         profile: &Profile,
         window: Option<&LowRamWindow>,
-        expected_live: Option<&[u8]>,
+        live_read: LiveRead<'_>,
         slot: u32,
         value: &[u8; 4],
         step: &str,
-        allow_cached_baseline_on_read_err: bool,
     ) -> Result<Option<(u32, Vec<u8>)>> {
         if let Some(win) = window {
             ensure!(
@@ -1033,29 +1054,30 @@ mod hook {
                 slot
             );
             let offset = (slot - win.start) as usize;
-            let mut block = match read(connection, profile, win.start, win.baseline.len() as u32) {
-                Ok(live) => {
-                    if let Some(expected) = expected_live {
-                        ensure!(
-                            live == expected,
-                            "low-RAM RMW window {:#x} changed before {step}",
-                            win.start
-                        );
-                    }
+            let length = win.baseline.len() as u32;
+            let mut block = match live_read {
+                LiveRead::Stage(expected) => {
+                    let live = read(connection, profile, win.start, length)?;
+                    ensure!(
+                        live == expected,
+                        "low-RAM RMW window {:#x} changed before {step}",
+                        win.start
+                    );
                     live
                 }
-                Err(e) if allow_cached_baseline_on_read_err => {
-                    tracing::warn!(
-                        target: "freemkv::disc",
-                        phase = "renesas_low_ram_cached_baseline",
-                        step,
-                        window_start = format_args!("{:#x}", win.start),
-                        error = %e,
-                        "low-RAM window read failed; writing from the earlier snapshot"
-                    );
-                    win.baseline.clone()
-                }
-                Err(e) => return Err(e),
+                LiveRead::Restore => read_with_retry(connection, profile, win.start, length)?,
+                LiveRead::RestoreReadBuffer => read(connection, profile, win.start, length)
+                    .unwrap_or_else(|e| {
+                        tracing::warn!(
+                            target: "freemkv::disc",
+                            phase = "renesas_low_ram_cached_baseline",
+                            step,
+                            window_start = format_args!("{:#x}", win.start),
+                            error = %e,
+                            "low-RAM window read failed; writing from the earlier snapshot"
+                        );
+                        win.baseline.clone()
+                    }),
             };
             block[offset..offset + 4].copy_from_slice(value);
             tracing::debug!(
@@ -1072,6 +1094,15 @@ mod hook {
             return Ok(Some((win.start, block)));
         }
         let mut bytes = *value;
+        tracing::debug!(
+            target: "freemkv::disc",
+            phase = "renesas_low_ram_write",
+            step,
+            selector = "0xb0",
+            address = format_args!("{:#x}", slot),
+            len = bytes.len(),
+            "writing 4-byte low-RAM slot"
+        );
         memory(connection, profile, slot, &mut bytes, true)?;
         Ok(None)
     }
@@ -1084,8 +1115,8 @@ mod hook {
         allocation: Range,
         original: Vec<u8>,
         payload: Vec<u8>,
-        installed_pointer: Vec<u8>,
-        vid_installed_pointer: Vec<u8>,
+        installed_pointer: [u8; 4],
+        vid_installed_pointer: [u8; 4],
         pointer_window: Option<LowRamWindow>,
         vid_window: Option<LowRamWindow>,
         security_window: Option<LowRamWindow>,
@@ -1109,7 +1140,7 @@ mod hook {
             &profile,
             trampoline.bytes.len() as u32,
             trampoline.alignment,
-            Some(&image),
+            &image,
         )?;
         tracing::debug!(
             target: "freemkv::disc",
@@ -1136,15 +1167,13 @@ mod hook {
                 == profile.write_original_table.to_be_bytes(),
             "WRITE BUFFER already hooked"
         );
-        let vid_installed_pointer = (space.cpu.start() + trampoline.vid_table_offset)
-            .to_be_bytes()
-            .to_vec();
+        let vid_installed_pointer = (space.cpu.start() + trampoline.vid_table_offset).to_be_bytes();
         ensure!(
             read(connection, &profile, sites.vid.slot, 4)?
                 == if existing {
-                    vid_installed_pointer.clone()
+                    vid_installed_pointer
                 } else {
-                    sites.vid.table.to_be_bytes().to_vec()
+                    sites.vid.table.to_be_bytes()
                 },
             "READ DISC STRUCTURE ownership mismatch"
         );
@@ -1277,9 +1306,7 @@ mod hook {
             allocation: space.cpu.clone(),
             original,
             payload,
-            installed_pointer: (space.cpu.start() + trampoline.table_offset)
-                .to_be_bytes()
-                .to_vec(),
+            installed_pointer: (space.cpu.start() + trampoline.table_offset).to_be_bytes(),
             vid_installed_pointer,
             pointer_window,
             vid_window,
@@ -1368,11 +1395,10 @@ mod hook {
                 connection,
                 profile,
                 p.pointer_window.as_ref(),
-                None,
+                LiveRead::RestoreReadBuffer,
                 profile.pointer_address,
                 &pointer,
                 "restore_rb_pointer",
-                true,
             )?;
             ensure!(
                 read(connection, profile, profile.pointer_address, 4)? == pointer,
@@ -1396,11 +1422,10 @@ mod hook {
                 connection,
                 profile,
                 p.vid_window.as_ref(),
-                None,
+                LiveRead::Restore,
                 p.sites.vid.slot,
                 &vid_original,
                 "restore_vid_pointer",
-                false,
             )?;
             ensure!(
                 read(connection, profile, p.sites.vid.slot, 4)? == vid_original,
@@ -1416,13 +1441,15 @@ mod hook {
         guards(connection, profile)?;
         restore_policy(connection, p)?;
         let mut original = p.original.clone();
-        if read(
+        // As for the slots: bytes that cannot be read are restored, not assumed stock.
+        let allocation_already_stock = read(
             connection,
             profile,
             p.allocation.start(),
             original.len() as u32,
-        )? != original
-        {
+        )
+        .is_ok_and(|cur| cur == original);
+        if !allocation_already_stock {
             tracing::debug!(
                 target: "freemkv::disc",
                 phase = "renesas_cleanup_step",
@@ -1451,6 +1478,15 @@ mod hook {
         warn_on_window_damage(connection, p);
         Ok(())
     }
+    /// Bytes of `live` that differ from the window snapshot, outside the 4-byte `slots`.
+    fn changed_neighbours(win: &LowRamWindow, live: &[u8], slots: &[u32]) -> usize {
+        (win.start..)
+            .zip(live.iter().zip(&win.baseline))
+            .filter(|&(at, (now, before))| {
+                now != before && !slots.iter().any(|&s| (s..s + 4).contains(&at))
+            })
+            .count()
+    }
     /// Report bytes around the restored slots that differ from the snapshot, as a cut-short
     /// 512-byte write leaves them. The firmware may have changed them itself, so they are
     /// not written back.
@@ -1471,12 +1507,7 @@ mod hook {
             seen.push(win.start);
             match read(connection, &p.profile, win.start, win.baseline.len() as u32) {
                 Ok(live) => {
-                    let changed = (win.start..)
-                        .zip(live.iter().zip(&win.baseline))
-                        .filter(|&(at, (now, before))| {
-                            now != before && !slots.iter().any(|&s| (s..s + 4).contains(&at))
-                        })
-                        .count();
+                    let changed = changed_neighbours(win, &live, &slots);
                     if changed > 0 {
                         tracing::warn!(
                             target: "freemkv::disc",
@@ -1533,9 +1564,9 @@ mod hook {
         ensure!(
             read(connection, &p.profile, p.profile.pointer_address, 4)?
                 == if existing {
-                    p.installed_pointer.clone()
+                    p.installed_pointer
                 } else {
-                    p.profile.original_table.to_be_bytes().to_vec()
+                    p.profile.original_table.to_be_bytes()
                 },
             "hook ownership changed"
         );
@@ -1547,9 +1578,9 @@ mod hook {
         ensure!(
             read(connection, &p.profile, p.sites.vid.slot, 4)?
                 == if existing {
-                    p.vid_installed_pointer.clone()
+                    p.vid_installed_pointer
                 } else {
-                    p.sites.vid.table.to_be_bytes().to_vec()
+                    p.sites.vid.table.to_be_bytes()
                 },
             "VID hook ownership changed"
         );
@@ -1618,11 +1649,7 @@ mod hook {
             )? == payload,
             "payload verification failed"
         );
-        let vid_pointer: [u8; 4] = p
-            .vid_installed_pointer
-            .as_slice()
-            .try_into()
-            .context("invalid VID pointer length")?;
+        let vid_pointer = p.vid_installed_pointer;
         let vid_selector = address(&p.profile, p.sites.vid.slot, 4)
             .map(|(s, _)| s)
             .unwrap_or(0);
@@ -1635,16 +1662,16 @@ mod hook {
             len = p.vid_window.as_ref().map_or(4, |w| w.baseline.len()),
             "staging Renesas VID callback pointer"
         );
+        // Unused without a window.
         let vid_expected = p.vid_window.as_ref().map(|w| w.baseline.as_slice());
         if let Some((win_start, written)) = write_low_ram_u32(
             connection,
             &p.profile,
             p.vid_window.as_ref(),
-            vid_expected,
+            LiveRead::Stage(vid_expected.unwrap_or_default()),
             p.sites.vid.slot,
             &vid_pointer,
             "vid_pointer_write",
-            false,
         )? {
             ensure!(
                 read(connection, &p.profile, win_start, written.len() as u32)? == written,
@@ -1656,11 +1683,7 @@ mod hook {
                 "VID installation verification failed"
             );
         }
-        let pointer: [u8; 4] = p
-            .installed_pointer
-            .as_slice()
-            .try_into()
-            .context("invalid READ BUFFER pointer length")?;
+        let pointer = p.installed_pointer;
         let rb_expected = p.pointer_window.as_ref().map(|win| {
             let mut expected = win.baseline.clone();
             if win.contains_slot(p.sites.vid.slot) {
@@ -1682,11 +1705,10 @@ mod hook {
             connection,
             &p.profile,
             p.pointer_window.as_ref(),
-            rb_expected.as_deref(),
+            LiveRead::Stage(rb_expected.as_deref().unwrap_or_default()),
             p.profile.pointer_address,
             &pointer,
             "rb_pointer_write",
-            false,
         )? {
             ensure!(
                 read(connection, &p.profile, win_start, written.len() as u32)? == written,
@@ -1708,7 +1730,7 @@ mod hook {
         Ok(())
     }
     fn restore_policy(connection: &mut dyn ScsiTransport, p: &Prepared) -> Result<()> {
-        let current = read(connection, &p.profile, p.sites.security_slot, 4)?;
+        let current = read_with_retry(connection, &p.profile, p.sites.security_slot, 4)?;
         let original = p.sites.security_table.to_be_bytes();
         let installed = p
             .sites
@@ -1719,15 +1741,22 @@ mod hook {
             "security table ownership changed"
         );
         if current == installed {
+            tracing::debug!(
+                target: "freemkv::disc",
+                phase = "renesas_cleanup_step",
+                step = "restore_policy",
+                address = format_args!("{:#x}", p.sites.security_slot),
+                len = p.security_window.as_ref().map_or(4, |w| w.baseline.len()),
+                "restoring security table pointer"
+            );
             write_low_ram_u32(
                 connection,
                 &p.profile,
                 p.security_window.as_ref(),
-                None,
+                LiveRead::Restore,
                 p.sites.security_slot,
                 &original,
                 "restore_policy",
-                false,
             )?;
             ensure!(
                 read(connection, &p.profile, p.sites.security_slot, 4)? == original,
@@ -1855,7 +1884,9 @@ mod hook {
     }
 
     mod discovery {
-        use crate::freemkv::renesas::hook::{Guard, Profile, generic_cdb, layout, sha256};
+        use crate::freemkv::renesas::hook::{
+            CONTROLLER_RAM_BASE, Guard, Profile, generic_cdb, layout, sha256,
+        };
         use crate::scsi::{DataDirection, ScsiTransport};
         use anyhow::{Context, Result, ensure};
         pub(super) use pioneer_optical::firmware::callbacks::opcode_site;
@@ -1889,10 +1920,10 @@ mod hook {
             let mut occupied = layout.overlay_ranges;
             // Reserve all memory up to the last guard, not just initialized byte runs.
             let last = layout.global_canaries.iter().max().context("no canaries")? + 2;
-            occupied.push(layout::Range::from_bounds(0xa00000, last)?);
+            occupied.push(layout::Range::from_bounds(CONTROLLER_RAM_BASE, last)?);
             Ok(Profile {
         normal_address:base,normal_length:image.len().try_into()?,normal_sha256:sha256(image),
-        controller_cpu_base:0xa00000,pointer_address:site.object_address,original_table:site.table_address,
+        controller_cpu_base:CONTROLLER_RAM_BASE,pointer_address:site.object_address,original_table:site.table_address,
         write_pointer_address:write.object_address,write_original_table:write.table_address,
         table_length:40,main_callback_offset:0x24,reserved_windows:layout.structural_gaps,
         occupied,guards:layout.global_canaries.into_iter().map(|cpu_address| Guard{cpu_address,expected:vec![0xa5,0xa5]}).collect(),
@@ -2104,7 +2135,8 @@ mod hook {
     pub(super) mod operations {
         //! Firmware-bound activation and runtime protocol.
         use crate::freemkv::renesas::hook::{
-            Guard, LOW_RAM_END, Relocation, Trampoline,
+            BRIDGE_DATA_OUT_GRANULARITY, CONTROLLER_RAM_BASE, CONTROLLER_RAM_LEN, Guard,
+            LOW_RAM_END, Relocation, Trampoline,
             firmware::{
                 Ea, Insn, Operand, Reg, Size, abs, cdb_byte, compare_byte, emit, emit_op,
                 instruction, pop, push,
@@ -2291,7 +2323,8 @@ mod hook {
                 read_u32(image, at + 14).context("missing acquisition destination")?;
             ensure!(
                 (2..=0x7ff0).contains(&source)
-                    && (0xa00000..=0xdffff0).contains(&destination)
+                    && (CONTROLLER_RAM_BASE..=CONTROLLER_RAM_BASE + CONTROLLER_RAM_LEN - 16)
+                        .contains(&destination)
                     && source.is_multiple_of(2)
                     && destination.is_multiple_of(2),
                 "invalid acquisition buffers"
@@ -3117,7 +3150,9 @@ mod hook {
                     buffers,
                 })
             }
-            /// `(address, length)` of everything the firmware or this hook changes at runtime.
+            /// `(address, length)` of what placement and window selection keep clear: the
+            /// slots this hook rewrites, the guard pointers it only checks, and the bytes
+            /// the firmware changes. The caller adds the READ BUFFER pointer.
             pub(super) fn mutable_sites(&self) -> [(u32, u32); 10] {
                 [
                     (self.vid.slot, 4),
@@ -3370,7 +3405,7 @@ mod hook {
                 "SUB",
                 Some(Size::Long),
                 Operand::Immediate {
-                    value: 0xa00000,
+                    value: CONTROLLER_RAM_BASE,
                     bits: 32,
                 },
                 Operand::Register(Reg::Long(2)),
@@ -3837,12 +3872,12 @@ mod hook {
                 controller_relative: false,
             });
             // Pad before the trailing security table so total payload length is a
-            // 512-byte sector multiple (friendlier to USB-SATA bridges on 0x3B 02 93
-            // Data-Out transfers) while keeping Sites::policy_table at the exact tail.
+            // multiple of the bridge's Data-Out granularity (for 0x3B 02 93) while
+            // keeping Sites::policy_table at the exact tail.
             let total_unpadded = bytes.len() + security_table.len();
-            let rem = total_unpadded % 512;
+            let rem = total_unpadded % BRIDGE_DATA_OUT_GRANULARITY;
             if rem != 0 {
-                bytes.resize(bytes.len() + (512 - rem), 0);
+                bytes.resize(bytes.len() + (BRIDGE_DATA_OUT_GRANULARITY - rem), 0);
             }
             let policy = bytes.len();
             let vid_policy =

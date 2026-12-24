@@ -5,7 +5,7 @@
 ### Fixed
 
 - Pioneer Renesas low-RAM callback pointer writes (`vid_pointer_write`, `rb_pointer_write`, and `cleanup()` pointer/policy restores) now use dynamically discovered, invariance-verified 512-byte read-modify-write windows over `0x3B 02 B0` (excluding active CDB/sense structs and mutable runtime sites, with automatic 4-byte fallback), so USB-SATA bridges that stall on non-512-byte `WRITE BUFFER` Data-Out transfers complete cleanly.
-- Pioneer Renesas recovery still restores the VID callback when its first read fails. Before, one failed read could leave it hooked, and the drive could not be unlocked again until a power cycle.
+- Pioneer Renesas recovery still restores the VID callback, the security policy and the borrowed RAM contents when a read fails once. Before, one failed read could leave them changed, and the drive could not be unlocked again until a power cycle.
 - Pioneer Renesas placement also avoids RAM that the firmware reaches only through bit instructions. A drive still unlocked by an older version may need one power cycle after the upgrade.
 
 ## [1.8.12] — 2026-12-18

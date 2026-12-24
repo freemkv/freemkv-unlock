@@ -40,8 +40,9 @@ for u in chain {
 }
 ```
 
-`unlocker_name(&drive_id)` tells you which firmware unlocker owns a drive by
-identity alone, without touching the drive.
+`unlocker_name(&drive_id)` looks the drive up in the bundled catalog, without
+touching it, and names the firmware unlocker that claims it. A drive found only by
+probing returns `None`.
 
 The optional `emulation` feature exposes the LibreDrive handshake wire format
 for the [bdemu](https://github.com/freemkv/bdemu) test emulator. Real clients

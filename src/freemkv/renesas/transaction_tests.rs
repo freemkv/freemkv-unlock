@@ -153,8 +153,8 @@ fn fixture() -> (Drive, Prepared) {
         allocation: Range::new(0xa01000, 1024).unwrap(),
         original: vec![0xaa; 1024],
         payload: vec![0x55; 1024],
-        installed_pointer: 0xa01040u32.to_be_bytes().to_vec(),
-        vid_installed_pointer: 0xa01080u32.to_be_bytes().to_vec(),
+        installed_pointer: 0xa01040u32.to_be_bytes(),
+        vid_installed_pointer: 0xa01080u32.to_be_bytes(),
         pointer_window: None,
         vid_window: None,
         security_window: None,
@@ -687,7 +687,7 @@ fn free_space_search_rejects_invalid_payloads_and_unbound_live_images() {
     profile.reserved_windows = vec![Range::new(0xa01000, 4096).unwrap()];
     let mut drive = MockTransport::always(Reply::good(vec![0; 4096]));
     for size in [0, MAX_PAYLOAD as u32 + 1] {
-        assert!(find_free_space(&mut drive, &profile, size, 4).is_err());
+        assert!(find_free_space_with_image(&mut drive, &profile, size, 4, &[]).is_err());
     }
     assert_eq!(drive.calls(), 0);
     assert!(find_free_spaces(&mut drive, &profile, 4).unwrap_err().to_string().contains("does not match its profile"));
@@ -1317,7 +1317,7 @@ fn placement_avoids_controller_addresses_the_firmware_references() {
     let profile = discovery::profile(&image).unwrap();
     // The only drive reads are the two canary guards.
     let mut drive = MockTransport::always(Reply::good(vec![0xa5; 2]));
-    let spaces = find_free_spaces_with_image(&mut drive, &profile, 4, Some(&image)).unwrap();
+    let spaces = find_free_spaces_with_image(&mut drive, &profile, 4, &image).unwrap();
     let ranges: Vec<(u32, u32)> = spaces
         .iter()
         .map(|s| (s.cpu.start(), s.cpu.end()))
@@ -1652,4 +1652,20 @@ fn low_ram_windows_stay_inside_low_ram_at_both_ends() {
             drive.ops
         );
     }
+}
+
+#[test]
+fn damage_check_counts_changed_neighbours_but_not_the_slots() {
+    let window = LowRamWindow {
+        start: 0xde0,
+        baseline: vec![0; LOW_RAM_RMW_LEN],
+    };
+    let mut live = window.baseline.clone();
+    // The slot at 0xe20 is offset 0x40; the bytes either side of it are neighbours.
+    live[0x40..0x44].fill(1);
+    assert_eq!(changed_neighbours(&window, &live, &[0xe20]), 0);
+    for at in [0x3f, 0x44, LOW_RAM_RMW_LEN - 1] {
+        live[at] = 1;
+    }
+    assert_eq!(changed_neighbours(&window, &live, &[0xe20]), 3);
 }
