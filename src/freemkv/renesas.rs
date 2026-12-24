@@ -168,7 +168,6 @@ impl super::Backend for Backend {
         let prepared = self.prepared.as_ref().ok_or(UnlockError::NotApplicable)?;
         hook::check_prepared(scsi, prepared, installed)
             .map_err(|e| hook::preparation_error(e, installed))?;
-        self.touched = true;
         if !installed {
             hook::stage(scsi, prepared).map_err(hook::transaction_error)?;
         }
@@ -350,7 +349,6 @@ mod hook {
         if direction == DataDirection::FromDevice {
             data.truncate(result.bytes_transferred);
         } else {
-            data.clear();
         }
         Ok(CdbReply {
             cdb: cdb.to_vec(),
@@ -609,7 +607,7 @@ mod hook {
             let b1 = image[i + 1];
             // Long immediates, MOV @aa:32, and the bit instructions on @aa:32.
             let candidate = if (b0 == 0x7a && (b1 & 0x88) == 0)
-                || ((b0 == 0x6a || b0 == 0x6b) && (b1 & 0x70) == 0x20)
+                || ((b0 == 0x6a || b0 == 0x6b) && (b1 & 0xf0) == 0x20)
                 || (b0 == 0x6a && matches!(b1, 0x30 | 0x38))
             {
                 decoded_operand(&image[i..], 2, &range)
@@ -782,7 +780,7 @@ mod hook {
     const SENSE_EXCLUDE_AHEAD: usize = 32;
     /// Read past the outermost windows by the larger forward reach. The forward reach
     /// is enough: a struct starting further back cannot reach into a window.
-    const LOW_RAM_SCAN_MARGIN: u32 = SENSE_EXCLUDE_AHEAD as u32;
+    const LOW_RAM_SCAN_MARGIN: u32 = 16;
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub(super) struct LowRamWindow {
@@ -832,7 +830,7 @@ mod hook {
                 return Ok(None);
             }
             let low_bound = max_end.saturating_sub(win_len).max(2);
-            let high_bound = min_slot.min(LOW_RAM_END - win_len) & !1;
+            let high_bound = min_slot & !1;
             if low_bound > high_bound {
                 return Ok(None);
             }
@@ -1421,7 +1419,7 @@ mod hook {
             write_low_ram_u32(
                 connection,
                 profile,
-                p.vid_window.as_ref(),
+                p.pointer_window.as_ref(),
                 LiveRead::Restore,
                 p.sites.vid.slot,
                 &vid_original,
@@ -1483,7 +1481,7 @@ mod hook {
         (win.start..)
             .zip(live.iter().zip(&win.baseline))
             .filter(|&(at, (now, before))| {
-                now != before && !slots.iter().any(|&s| (s..s + 4).contains(&at))
+                now != before && !slots.iter().any(|&s| (s..s + 3).contains(&at))
             })
             .count()
     }
