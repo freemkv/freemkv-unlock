@@ -1373,3 +1373,41 @@ fn each_pointer_gets_its_own_window_when_no_shared_one_is_usable() {
         }
     }
 }
+
+#[test]
+fn a_failed_window_reread_after_cleanup_is_not_repeated() {
+    /// Low RAM no longer answers window-sized reads once cleanup has written everything.
+    struct Stalled {
+        inner: Drive,
+        window_reads: usize,
+    }
+    impl ScsiTransport for Stalled {
+        fn execute(
+            &mut self,
+            cdb: &[u8],
+            direction: DataDirection,
+            data: &mut [u8],
+            timeout_ms: u32,
+        ) -> crate::scsi::Result<ScsiResult> {
+            if direction == DataDirection::FromDevice && data.len() == LOW_RAM_RMW_LEN {
+                self.window_reads += 1;
+                return Err(fault());
+            }
+            self.inner.execute(cdb, direction, data, timeout_ms)
+        }
+    }
+    let (mut d, mut p) = fixture();
+    d.critical = true;
+    p.pointer_window = Some(shared_window(&d));
+    p.security_window = Some(LowRamWindow {
+        start: operations::SECURITY_SLOT,
+        baseline: d.get(operations::SECURITY_SLOT, LOW_RAM_RMW_LEN),
+    });
+    let mut drive = Stalled {
+        inner: d,
+        window_reads: 0,
+    };
+    // Everything is stock already, so the only window reads are the damage check's.
+    cleanup(&mut drive, &p).expect("the check cannot fail a good cleanup");
+    assert_eq!(drive.window_reads, 1, "each stalled read costs a full timeout");
+}
