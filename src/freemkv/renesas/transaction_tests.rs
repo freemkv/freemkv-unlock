@@ -2109,6 +2109,8 @@ fn cleanup_stops_when_its_own_write_damaged_the_write_buffer_slot() {
     };
     let error = cleanup(&mut drive, &p).unwrap_err().to_string();
     assert_eq!(error, "independent restoration path changed");
+    // Nothing more goes out through the damaged callback.
+    assert_eq!(drive.writes, 1);
     assert_eq!(
         drive.inner.get(p.allocation.start(), p.payload.len()),
         p.payload
@@ -2127,5 +2129,31 @@ fn placement_skips_a_region_too_small_for_the_payload() {
     assert_eq!(
         (space.cpu.start(), space.cpu.length()),
         (0xa00204, 1024)
+    );
+}
+
+#[test]
+fn cleanup_stops_when_the_policy_write_damaged_the_write_buffer_slot() {
+    let (mut d, mut p) = activated(true);
+    // A drive whose WRITE BUFFER slot sits in the policy window.
+    p.profile.write_pointer_address = operations::SECURITY_SLOT + 0x10;
+    d.put(
+        p.profile.write_pointer_address,
+        &p.profile.write_original_table.to_be_bytes(),
+    );
+    let mut drive = CutShortWrite {
+        inner: d,
+        selector: 0xb0,
+        // After the READ BUFFER and VID restores.
+        cut: 3,
+        keep: 8,
+        writes: 0,
+    };
+    let error = cleanup(&mut drive, &p).unwrap_err().to_string();
+    assert_eq!(error, "independent restoration path changed");
+    // The SDRAM restore would have gone out through the damaged callback.
+    assert_eq!(
+        drive.inner.get(p.allocation.start(), p.payload.len()),
+        p.payload
     );
 }
