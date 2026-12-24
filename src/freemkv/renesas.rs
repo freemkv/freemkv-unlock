@@ -1400,6 +1400,17 @@ mod hook {
         );
         Ok(())
     }
+    /// Every WRITE BUFFER command runs through this slot, and a cut-short 512-byte restore
+    /// may have damaged it, so it is checked before the next write is sent.
+    fn check_write_path(connection: &mut dyn ScsiTransport, profile: &Profile) -> Result<()> {
+        ensure!(
+            read_with_retry(connection, profile, profile.write_pointer_address, 4)?
+                == profile.write_original_table.to_be_bytes(),
+            "independent restoration path changed"
+        );
+        Ok(())
+    }
+
     pub(super) fn cleanup(connection: &mut dyn ScsiTransport, p: &Prepared) -> Result<()> {
         let profile = &p.profile;
         tracing::debug!(
@@ -1438,6 +1449,7 @@ mod hook {
                 read_with_retry(connection, profile, profile.pointer_address, 4)? == pointer,
                 "hook detach failed"
             );
+            check_write_path(connection, profile)?;
         }
         let vid_original = p.sites.vid.table.to_be_bytes();
         // As above: a slot that cannot be read is restored, not assumed stock.
@@ -1466,11 +1478,7 @@ mod hook {
                 "VID hook detach failed"
             );
         }
-        ensure!(
-            read_with_retry(connection, profile, profile.write_pointer_address, 4)?
-                == profile.write_original_table.to_be_bytes(),
-            "independent restoration path changed"
-        );
+        check_write_path(connection, profile)?;
         // If nested execution did not restore its callback, do not free that payload.
         guards_read_by(connection, profile, read_with_retry)?;
         restore_policy(connection, p)?;
@@ -1796,6 +1804,7 @@ mod hook {
                 read_with_retry(connection, &p.profile, p.sites.security_slot, 4)? == original,
                 "security table restoration failed"
             );
+            check_write_path(connection, &p.profile)?;
         }
         Ok(())
     }
