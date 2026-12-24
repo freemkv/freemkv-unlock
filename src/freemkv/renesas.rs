@@ -1411,6 +1411,28 @@ mod hook {
         Ok(())
     }
 
+    /// The same check ahead of a pointer restore: only a slot that reads back damaged stops
+    /// it. One that cannot be read does not, because leaving a hook in place is worse.
+    fn refuse_damaged_write_path(
+        connection: &mut dyn ScsiTransport,
+        profile: &Profile,
+    ) -> Result<()> {
+        match read_with_retry(connection, profile, profile.write_pointer_address, 4) {
+            Ok(cur) => ensure!(
+                cur == profile.write_original_table.to_be_bytes(),
+                "independent restoration path changed"
+            ),
+            Err(e) => tracing::warn!(
+                target: "freemkv::disc",
+                phase = "renesas_cleanup_write_path_unread",
+                address = format_args!("{:#x}", profile.write_pointer_address),
+                error = %e,
+                "could not check the WRITE BUFFER slot; restoring anyway"
+            ),
+        }
+        Ok(())
+    }
+
     pub(super) fn cleanup(connection: &mut dyn ScsiTransport, p: &Prepared) -> Result<()> {
         let profile = &p.profile;
         tracing::debug!(
@@ -1425,17 +1447,12 @@ mod hook {
         // Check live value when readable so a drive that already reset back to stock (or
         // failed before pointer writes) avoids unnecessary WRITE BUFFER commands.
         let pointer = profile.original_table.to_be_bytes();
-        let live = read(connection, profile, profile.pointer_address, 4).ok();
+        let live = read_with_retry(connection, profile, profile.pointer_address, 4).ok();
         let pointer_already_stock = live.as_ref().is_some_and(|cur| *cur == pointer);
         // With the hook intact, reads can be trusted, so a write path that staging damaged
         // is found here. Otherwise the pointer is restored blind: reads may need it first.
-        if live.is_some_and(|cur| cur == p.installed_pointer)
-            && let Ok(cur) = read_with_retry(connection, profile, profile.write_pointer_address, 4)
-        {
-            ensure!(
-                cur == profile.write_original_table.to_be_bytes(),
-                "independent restoration path changed"
-            );
+        if live.is_some_and(|cur| cur == p.installed_pointer) {
+            refuse_damaged_write_path(connection, profile)?;
         }
         if !pointer_already_stock {
             tracing::debug!(
@@ -1465,7 +1482,7 @@ mod hook {
         let vid_already_stock =
             read(connection, profile, p.sites.vid.slot, 4).is_ok_and(|cur| cur == vid_original);
         if !vid_already_stock {
-            check_write_path(connection, profile)?;
+            refuse_damaged_write_path(connection, profile)?;
             tracing::debug!(
                 target: "freemkv::disc",
                 phase = "renesas_cleanup_step",
