@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "freemkv-unlock"
-version = "1.8.12"
+version = "1.8.13"
 dependencies = [
  "aes",
  "anyhow",
