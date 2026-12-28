@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.8.15] — UNRELEASED
+
+### Fixed
+
+- **MediaTek (LG, ASUS) drives: a drive that refuses the Volume ID stays unlocked.** An unlock the drive had confirmed was dropped, and the scan went on as with a locked drive (E7024). The log now says why the Volume ID could not be read.
+
 ## [1.8.14] — 2026-12-28
 
 ### Changed

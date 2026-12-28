@@ -15,7 +15,7 @@ mod error;
 mod platform;
 mod profile;
 
-use crate::ld::error::Result;
+use crate::ld::error::{Error, Result};
 use crate::scsi::{DataDirection, ScsiTransport};
 use crate::{DriveId, UnlockCtx, UnlockError, Unlocked, Unlocker};
 
@@ -84,7 +84,25 @@ impl LdUnlocker {
         };
 
         let mut buf = vec![0u8; RESPONSE_LEN];
-        let result = scsi.execute(&cdb, DataDirection::FromDevice, &mut buf, 5_000)?;
+        let result = match scsi.execute(&cdb, DataDirection::FromDevice, &mut buf, 5_000) {
+            Ok(r) => r,
+            Err(e) => {
+                let e = Error::from(e);
+                if e.is_transport_failure() {
+                    return Err(e);
+                }
+                // libfreemkv's transport reports a drive's refusal as `Err`. The Volume ID is
+                // optional: losing it must not lose an unlock the drive confirmed.
+                tracing::warn!(
+                    target: "freemkv::disc",
+                    phase = "oem_vid_refused",
+                    error = %e,
+                    sense = ?e.sense_triple(),
+                    "the drive refused the OEM VID command; the unlock stands without a Volume ID"
+                );
+                return Ok(None);
+            }
+        };
         // Per the transport contract a drive sense arrives as `Ok` with non-zero
         // `status`, not `Err` — without this check a CHECK CONDITION reads as a
         // successful response and the zero-filled buffer parses as a bogus VID.
