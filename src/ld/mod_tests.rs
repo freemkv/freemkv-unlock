@@ -148,6 +148,75 @@ fn read_oem_vid_transport_fault_propagates() {
     assert_eq!(UnlockError::from(err), UnlockError::Transport);
 }
 
+// libfreemkv's transport reports a drive's refusal as `Err` with the sense: still "no
+// Volume ID", never a transport fault.
+#[test]
+fn read_oem_vid_refused_as_err_is_none() {
+    use crate::scsi::mock::{MockTransport, Reply};
+    let mut t = MockTransport::always(Reply::illegal_request_as_err());
+    let got = LdUnlocker::new()
+        .read_oem_vid(&mut t, &known_vid_profile())
+        .expect("a refusal is not a transport fault");
+    assert_eq!(got, None);
+}
+
+// Answers everything as a fully unlocked drive, but refuses the Volume ID command the way
+// libfreemkv's transport reports it.
+struct RefusesVid {
+    resp: Vec<u8>,
+    vid_cdb: [u8; 10],
+    refused: usize,
+}
+impl ScsiTransport for RefusesVid {
+    fn execute(
+        &mut self,
+        cdb: &[u8],
+        _dir: DataDirection,
+        data: &mut [u8],
+        _timeout_ms: u32,
+    ) -> crate::scsi::Result<ScsiResult> {
+        if cdb == self.vid_cdb {
+            self.refused += 1;
+            let mut sense = [0u8; 32];
+            (sense[2], sense[12]) = (0x05, 0x24);
+            return Err(crate::scsi::ScsiError {
+                status: 0x02,
+                sense: Some(sense),
+            });
+        }
+        let n = self.resp.len().min(data.len());
+        data[..n].copy_from_slice(&self.resp[..n]);
+        Ok(ScsiResult {
+            status: 0,
+            bytes_transferred: n,
+            sense: [0u8; 32],
+        })
+    }
+}
+
+// BP60NB10 field report: the drive confirmed the unlock, then refused the Volume ID. The
+// unlock was dropped and the scan went on to E7024.
+#[test]
+fn a_refused_volume_id_keeps_the_unlock() {
+    let id = known_vid_drive_id();
+    let profile = known_vid_profile();
+    let mut resp = vec![0u8; 64];
+    resp[0..4].copy_from_slice(&profile.signature);
+    resp[12..16].copy_from_slice(&[0x4D, 0x4D, 0x6B, 0x76]);
+    resp[16..20].copy_from_slice(&[0x4C, 0x62, 0x44, 0x72]);
+    let mut t = RefusesVid {
+        resp,
+        vid_cdb: profile.read_vid_cdb.expect("vid cdb"),
+        refused: 0,
+    };
+    let unlocked = LdUnlocker::new()
+        .unlock(&mut t, &ctx(&id))
+        .expect("no transport fault")
+        .expect("the drive confirmed the unlock");
+    assert_eq!(t.refused, 1, "the Volume ID was asked for once");
+    assert_eq!(unlocked.vid, None);
+}
+
 /// A profile with no OEM-VID CDB → `Ok(None)` without touching the drive.
 #[test]
 fn read_oem_vid_no_cdb_is_none() {
