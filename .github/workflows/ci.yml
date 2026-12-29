@@ -32,8 +32,8 @@ permissions:
 # used, matching the binary crates' ci.yml: CI's sibling path-patch layout
 # resolves the freemkv crates as path packages, which `--locked` can't satisfy.
 
-# Jobs listed in the variable CI_LINUX_ARM (ids, comma-separated, no spaces) run on our
-# own machines; the others, and every pull request from a fork, run on GitHub's.
+# Runner: a job listed in CI_NATIVE, else in CI_LINUX_ARM (comma-separated, no spaces), runs on our
+# own machines. Entries are the names runs-on tests, not always job ids. Unlisted and forks: GitHub.
 jobs:
   # ── Single source of truth for the MSRV ─────────────────────────────────────
   #
@@ -91,10 +91,11 @@ jobs:
       # stable makes new-lint debt a BLOCKING gate the pinned version would
       # otherwise hide. The MSRV pin is installed second so it stays the default
       # toolchain (fmt uses it implicitly); clippy is invoked with `+stable`.
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
+          toolchain: stable
           components: clippy
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: ${{ needs.resolve-msrv.outputs.v }}
           components: rustfmt
@@ -110,7 +111,7 @@ jobs:
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',test,') && '["self-hosted","linux-arm"]' || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: ${{ needs.resolve-msrv.outputs.v }}
       - uses: Swatinem/rust-cache@v2
@@ -143,7 +144,9 @@ jobs:
           mkdir -p libfreemkv/.cargo
           printf '[patch.crates-io]\nfreemkv-unlock = { path = "../freemkv-unlock" }\n' > libfreemkv/.cargo/config.toml
       # Dependents track current Rust, not this crate's MSRV.
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
@@ -166,14 +169,16 @@ jobs:
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',coverage,') && '["self-hosted","linux-arm"]' || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: ${{ needs.resolve-msrv.outputs.v }}
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: freemkv-unlock-coverage
-      - uses: taiki-e/install-action@cargo-llvm-cov
+      - uses: taiki-e/install-action@4ce04ff71051d1d43b3c1166c70c1e8a958d8dc9 # v2
+        with:
+          tool: cargo-llvm-cov
       - run: cargo llvm-cov --workspace --lcov --output-path lcov.info
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -196,7 +201,11 @@ jobs:
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_NATIVE), ',deny,') && '["self-hosted","native"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',deny,') && '["self-hosted","linux-arm"]' || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@cargo-deny
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@4ce04ff71051d1d43b3c1166c70c1e8a958d8dc9 # v2
+        with:
+          tool: cargo-deny
       - run: cargo deny check advisories bans licenses sources
 
