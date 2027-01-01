@@ -41,6 +41,33 @@ fn handshake_err(err: Error, fallback: Error) -> Error {
     fallback
 }
 
+/// Map a failed AGID allocation. A drive that refuses this medium's format (ILLEGAL REQUEST,
+/// ASC 0x30) cannot run the AACS login for this disc at all — a UHD (AACS 2.0) disc in an
+/// AACS 1.0 Blu-ray drive answers this way — so it is its own error, not a generic alloc
+/// failure and not a transport fault. No host certificate can change it.
+fn agid_alloc_err(err: Error) -> Error {
+    if let Error::Scsi {
+        status,
+        sense: Some(sense),
+        ..
+    } = &err
+    {
+        if *status == crate::scsi::SCSI_STATUS_CHECK_CONDITION && sense.is_incompatible_medium() {
+            tracing::info!(
+                target: "freemkv::disc",
+                phase = "aacs_incompatible_medium",
+                error_code = Error::AacsDriveIncompatible.code(),
+                sense_key = sense.sense_key,
+                asc = sense.asc,
+                ascq = sense.ascq,
+                "the drive refused the AACS login: this medium's format is incompatible with the drive"
+            );
+            return Error::AacsDriveIncompatible;
+        }
+    }
+    handshake_err(err, Error::AacsAgidAlloc)
+}
+
 fn scsi_read(session: &mut dyn ScsiTransport, cdb: &[u8], len: usize) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; len];
     let r = session.execute(cdb, DataDirection::FromDevice, &mut buf, 5_000)?;
@@ -1053,8 +1080,7 @@ fn aacs1_ake<'a>(
 
     // Step 2: Allocate AGID
     let cdb = cdb_report_key(0, 0x00, 8);
-    let response =
-        scsi_read(session, &cdb, 8).map_err(|e| handshake_err(e, Error::AacsAgidAlloc))?;
+    let response = scsi_read(session, &cdb, 8).map_err(agid_alloc_err)?;
     let agid = (response[7] >> 6) & 0x03;
 
     // From here on we HOLD the AGID: an error below drops the guard, releasing it.
@@ -1227,8 +1253,7 @@ fn aacs2_authenticate_p256_with_anchor<'a>(
 
     // Step 2: Allocate AGID
     let cdb = cdb_report_key(0, 0x00, 8);
-    let response =
-        scsi_read(session, &cdb, 8).map_err(|e| handshake_err(e, Error::AacsAgidAlloc))?;
+    let response = scsi_read(session, &cdb, 8).map_err(agid_alloc_err)?;
     let agid = (response[7] >> 6) & 0x03;
 
     // From here we HOLD the AGID: an error below drops the guard, releasing it.
@@ -1910,6 +1935,10 @@ fn try_host_cert(
             v1_drive_dead: true,
             ..
         } => Err(CertRouteFailure::DriveCertInvalid),
+        CertOutcome::Reject {
+            error: Error::AacsDriveIncompatible,
+            ..
+        } => Err(CertRouteFailure::DriveIncompatible),
         CertOutcome::Reject {
             error: Error::AacsAgidAlloc,
             ..

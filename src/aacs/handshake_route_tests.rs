@@ -276,6 +276,17 @@ fn a_failure_of_the_drive_does_not_ask_the_next_source() {
     let mut s = sources();
     let r = route(&mut t, &mut s);
     assert_eq!(r.unwrap_err(), CertRouteFailure::DriveFault, "no AGID");
+
+    // A drive that refuses the medium's format (ILLEGAL REQUEST / ASC 0x30) — a UHD disc in
+    // an AACS 1.0 drive — is told apart from a generic fault, so the app can explain it.
+    let mut t = MockTransport::always(Reply::incompatible_medium());
+    let mut s = sources();
+    assert_eq!(
+        route(&mut t, &mut s).unwrap_err(),
+        CertRouteFailure::DriveIncompatible,
+        "incompatible medium, not a generic drive fault"
+    );
+    assert_eq!(s.asked, 1, "no other source can help an incompatible drive");
     assert_eq!(
         (s.asked, t.calls()),
         (1, 5),
