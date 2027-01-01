@@ -9,6 +9,8 @@ mod error;
 mod handshake;
 mod supply;
 
+/// The same checks the login makes before it sends a certificate, for a test of a key service.
+pub use handshake::aacs1_host_cert_fault;
 /// Keypair-validity check for a stored AACS 1.0 host cert (`priv·G ==
 /// cert_pub_key`). Exposed for the key service, which must refuse to serve a
 /// cert whose stored private key doesn't match its certificate.
