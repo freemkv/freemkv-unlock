@@ -7,6 +7,7 @@
 //!
 //! Supports AACS 1.0 and AACS 2.0 cert chains.
 use crate::aacs::error::{Error, Result};
+use crate::aacs::supply::{CertRouteFailure, HostCertSupply, SupplyStopped};
 use crate::scsi::{AgidGuard, DataDirection, ScsiTransport};
 use num_bigint::BigUint;
 use num_traits::{One, Zero};
@@ -22,6 +23,29 @@ fn handshake_err(err: Error, fallback: Error) -> Error {
     } else {
         fallback
     }
+}
+
+/// [`handshake_err`] for the two steps at which the drive judges the host certificate. It
+/// logs the sense of the refusal, which the mapped error does not carry.
+fn cert_step_err(err: Error, fallback: Error) -> Error {
+    if let Error::Scsi {
+        status,
+        sense: Some(sense),
+        ..
+    } = &err
+    {
+        tracing::info!(
+            target: "freemkv::disc",
+            phase = "host_cert_refused",
+            error_code = fallback.code(),
+            status = *status,
+            sense_key = sense.sense_key,
+            asc = sense.asc,
+            ascq = sense.ascq,
+            "the drive refused the host certificate"
+        );
+    }
+    handshake_err(err, fallback)
 }
 
 fn scsi_read(session: &mut dyn ScsiTransport, cdb: &[u8], len: usize) -> Result<Vec<u8>> {
@@ -1073,12 +1097,12 @@ fn aacs_authenticate_with_agid(
     send_buf[24..116].copy_from_slice(&host_cert[..92]);
 
     let cdb = cdb_send_key(agid, 0x01, 116);
-    scsi_write(session, &cdb, &send_buf).map_err(|e| handshake_err(e, Error::AacsCertRejected))?;
+    scsi_write(session, &cdb, &send_buf).map_err(|e| cert_step_err(e, Error::AacsCertRejected))?;
 
     // Step 5: Read drive certificate + nonce (REPORT KEY format 0x01)
     let cdb = cdb_report_key(agid, 0x01, 116);
     let response =
-        scsi_read(session, &cdb, 116).map_err(|e| handshake_err(e, Error::AacsCertRead))?;
+        scsi_read(session, &cdb, 116).map_err(|e| cert_step_err(e, Error::AacsCertRead))?;
 
     let mut drive_nonce = [0u8; 20];
     let mut drive_cert = [0u8; 92];
@@ -1576,10 +1600,10 @@ enum CertOutcome {
     Transport,
     /// Auth completed but no usable VID — terminal.
     VidUnavailable,
-    /// Rejected (non-transport) — record + try the next cert. `v1_drive_dead`:
+    /// Rejected (non-transport), with the step that failed. `v1_drive_dead`:
     /// the 1.0 AKE failed on the drive's own cert ([`V1Fail::DriveCert`]).
     Reject {
-        code: u16,
+        error: Error,
         v1_drive_dead: bool,
     },
 }
@@ -1639,7 +1663,7 @@ fn attempt_one_cert(
                 let e = f.into_error();
                 if !has_v2 {
                     return CertOutcome::Reject {
-                        code: e.code(),
+                        error: e,
                         v1_drive_dead,
                     };
                 }
@@ -1668,11 +1692,17 @@ fn attempt_one_cert(
         },
         Err(e) if e.is_scsi_transport_failure() => CertOutcome::Transport,
         Err(e) => CertOutcome::Reject {
-            code: e.code(),
+            error: e,
             v1_drive_dead,
         },
     }
 }
+
+// Wedge guard: back-to-back attempts can drive consumer optical drives into a fast-fail
+// firmware wedge. So at most this many reach the drive in one handshake, whatever gave
+// the certificates, with a pause before each but the first.
+const MAX_CERT_ATTEMPTS: usize = 3;
+const PER_CERT_BACKOFF_MS: u64 = 1000;
 
 /// [`run_cert_handshake`] with the LA trust anchors and the P-256-enable flag as
 /// parameters, so tests can drive the full 1.0 and 2.0 AKEs under self-generated
@@ -1696,11 +1726,6 @@ pub(crate) fn run_cert_handshake_with_anchors(
         "handshake starting"
     );
 
-    // Cert-attempt wedge guard: an earlier version fired attempts back-to-back
-    // with no pause, which can drive consumer optical drives into a fast-fail
-    // firmware wedge. Defense-in-depth: cap drive attempts, sleep between them.
-    const MAX_CERT_ATTEMPTS: usize = 3;
-    const PER_CERT_BACKOFF_MS: u64 = 1000;
     let la = (la_v1.0, la_v1.1, la_v2.0, la_v2.1);
     let mut last_err_code: Option<u16> = None;
     // The wedge guard caps attempts that TOUCH the drive; the free up-front
@@ -1772,10 +1797,10 @@ pub(crate) fn run_cert_handshake_with_anchors(
             }
             CertOutcome::VidUnavailable => return Err(UnlockError::VidUnavailable),
             CertOutcome::Reject {
-                code,
+                error,
                 v1_drive_dead: dead,
             } => {
-                last_err_code = Some(code);
+                last_err_code = Some(error.code());
                 v1_drive_dead |= dead;
             }
         }
@@ -1805,8 +1830,215 @@ pub(crate) fn run_cert_handshake_with_anchors(
     Err(UnlockError::HandshakeRejected)
 }
 
+// ── Certificates asked source by source ─────────────────────────────────────
+
+/// The first check a v1 certificate fails, or `None` when it is valid: what a drive would
+/// refuse it for, found without a drive command. Common book 0.953, 4.3 steps 8, 9 and 27.
+fn v1_cert_fault(hc: &crate::HostCert, la: (&[u8; 20], &[u8; 20])) -> Option<&'static str> {
+    let cert = &hc.certificate;
+    if cert.len() < 92 {
+        Some("length")
+    } else if cert[0] != 0x02 {
+        Some("type")
+    } else if cert[2..4] != [0x00, 0x5C] {
+        Some("length field")
+    } else if !verify_cert_with_anchor(cert, la.0, la.1) {
+        Some("LA signature")
+    } else if !aacs1_keypair_matches(&hc.private_key, cert) {
+        Some("private key")
+    } else {
+        None
+    }
+}
+
+/// The one certificate of a source that may be sent, and whether the disc's revocation
+/// list names it. Among the valid ones: not listed before listed, then Bus Encryption
+/// Capable before not (a capable drive refuses a host that is not), then the source's order.
+fn pick_host_cert<'c>(
+    certs: &'c [crate::HostCert],
+    source: usize,
+    la: (&[u8; 20], &[u8; 20]),
+    supply: &dyn HostCertSupply,
+) -> Option<(&'c crate::HostCert, bool)> {
+    let mut best: Option<(&crate::HostCert, (bool, bool))> = None;
+    for (idx, hc) in certs.iter().enumerate() {
+        if let Some(check) = v1_cert_fault(hc, la) {
+            tracing::info!(
+                target: "freemkv::disc",
+                phase = "host_cert_invalid",
+                source,
+                cert_index = idx,
+                check,
+                host_id = %cert_host_id_hex(&hc.certificate),
+                "skipping a host certificate that fails a check; it is not sent to the drive"
+            );
+            continue;
+        }
+        let mut host_id = [0u8; 6];
+        host_id.copy_from_slice(&hc.certificate[4..10]);
+        let rank = (supply.is_revoked(&host_id), hc.certificate[1] & 0x01 == 0);
+        if best.is_none_or(|(_, best_rank)| rank < best_rank) {
+            best = Some((hc, rank));
+        }
+    }
+    best.map(|(hc, (listed, _))| (hc, listed))
+}
+
+/// Send one picked certificate. `Ok(None)`: the drive refused it, or failed a command
+/// after it was sent, so another source's may still work. `Err`: no other can.
+fn try_host_cert(
+    scsi: &mut dyn ScsiTransport,
+    hc: &crate::HostCert,
+    source: usize,
+    listed: bool,
+    la: (&[u8; 20], &[u8; 20], &[u8; 32], &[u8; 32]),
+    allow_p256: bool,
+) -> std::result::Result<Option<CertHandshake>, CertRouteFailure> {
+    let has_v2 = v2_creds_usable(hc, allow_p256);
+    match attempt_one_cert(scsi, hc, source, la, true, has_v2) {
+        CertOutcome::Ok(ch) => Ok(Some(ch)),
+        CertOutcome::Transport => Err(CertRouteFailure::Transport),
+        CertOutcome::VidUnavailable => Err(CertRouteFailure::VidUnavailable),
+        CertOutcome::Reject {
+            v1_drive_dead: true,
+            ..
+        } => Err(CertRouteFailure::DriveCertInvalid),
+        CertOutcome::Reject {
+            error: Error::AacsAgidAlloc,
+            ..
+        } => Err(CertRouteFailure::DriveFault),
+        CertOutcome::Reject { error, .. } => {
+            // Only the answer to the certificate itself proves a refusal; a drive may
+            // give it a command late, so a later failure counts as a possible one.
+            let proven = matches!(
+                error,
+                Error::AacsCertRejected | Error::AacsCertRead | Error::AacsCertVerify
+            );
+            tracing::info!(
+                target: "freemkv::disc",
+                phase = "host_cert_not_accepted",
+                source,
+                host_id = %cert_host_id_hex(&hc.certificate),
+                error_code = error.code(),
+                certificate_refused = proven,
+                on_revocation_list = listed,
+                "the login with this source's host certificate failed"
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// Ask `supply` for one source after the other and log in with the one certificate picked
+/// from each, until the drive opens or a failure shows that no certificate can help. One
+/// on the disc's revocation list is sent only when there was no other to send: a
+/// compliant drive refuses it, but not every drive enforces the list.
+pub(crate) fn run_cert_route(
+    scsi: &mut dyn ScsiTransport,
+    supply: &mut dyn HostCertSupply,
+) -> std::result::Result<CertHandshake, CertRouteFailure> {
+    run_cert_route_with_anchors(
+        scsi,
+        supply,
+        (&AACS_LA_PUB_X, &AACS_LA_PUB_Y),
+        (&AACS2_LA_PUB_X, &AACS2_LA_PUB_Y),
+        AACS2_P256_EXPERIMENTAL,
+    )
+    .inspect_err(|reason| {
+        tracing::info!(
+            target: "freemkv::disc",
+            phase = "cert_route_failed",
+            ?reason,
+            "the AACS host-certificate handshake gave no Volume ID"
+        );
+    })
+}
+
+/// [`run_cert_route`] with the LA trust anchors and the P-256 gate as parameters, for the
+/// same reason as [`run_cert_handshake_with_anchors`].
+pub(crate) fn run_cert_route_with_anchors(
+    scsi: &mut dyn ScsiTransport,
+    supply: &mut dyn HostCertSupply,
+    la_v1: (&[u8; 20], &[u8; 20]),
+    la_v2: (&[u8; 32], &[u8; 32]),
+    allow_p256: bool,
+) -> std::result::Result<CertHandshake, CertRouteFailure> {
+    let la = (la_v1.0, la_v1.1, la_v2.0, la_v2.1);
+    let mut offered = false;
+    // The certificates sent so far, one per drive attempt.
+    let mut tried: Vec<Vec<u8>> = Vec::new();
+    let mut first_listed: Option<(usize, crate::HostCert)> = None;
+    let mut sources = 0usize;
+    while tried.len() < MAX_CERT_ATTEMPTS {
+        let certs = match supply.next_source() {
+            Ok(Some(certs)) => certs,
+            Ok(None) => break,
+            Err(SupplyStopped) => return Err(CertRouteFailure::Stopped),
+        };
+        let source = sources;
+        sources += 1;
+        offered |= !certs.is_empty();
+        let Some((hc, listed)) = pick_host_cert(&certs, source, la_v1, supply) else {
+            continue;
+        };
+        if listed {
+            tracing::info!(
+                target: "freemkv::disc",
+                phase = "host_cert_on_revocation_list",
+                source,
+                host_id = %cert_host_id_hex(&hc.certificate),
+                "this source's host certificate is on the disc's revocation list; \
+                 asking the next source first"
+            );
+            if first_listed.is_none() {
+                first_listed = Some((source, hc.clone()));
+            }
+            continue;
+        }
+        if tried.contains(&hc.certificate) {
+            tracing::debug!(
+                target: "freemkv::disc",
+                phase = "host_cert_already_tried",
+                source,
+                "this source gives a host certificate that was already tried"
+            );
+            continue;
+        }
+        // Halt-aware (stop-design-v5 §2.3): a Stop ends the wait at once.
+        let backoff = std::time::Duration::from_millis(PER_CERT_BACKOFF_MS);
+        if !tried.is_empty() && scsi.pause(backoff).is_err() {
+            return Err(CertRouteFailure::Stopped);
+        }
+        tried.push(hc.certificate.clone());
+        if let Some(ch) = try_host_cert(scsi, hc, source, false, la, allow_p256)? {
+            return Ok(ch);
+        }
+    }
+    if tried.is_empty()
+        && let Some((source, hc)) = &first_listed
+    {
+        return try_host_cert(scsi, hc, *source, true, la, allow_p256)?
+            .ok_or(CertRouteFailure::HostCertRejected);
+    }
+    Err(if !tried.is_empty() {
+        CertRouteFailure::HostCertRejected
+    } else if offered {
+        CertRouteFailure::NoUsableHostCert
+    } else {
+        CertRouteFailure::NoHostCert
+    })
+}
+
 // ── Tests ───────────────────────────────────────────────────────────────────
+
+#[cfg(any(test, feature = "test-util"))]
+#[path = "handshake_test_util.rs"]
+pub mod test_util;
 
 #[cfg(test)]
 #[path = "handshake_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "handshake_route_tests.rs"]
+mod route_tests;

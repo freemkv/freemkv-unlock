@@ -444,10 +444,9 @@ fn type_0x11_drive_cert_is_rejected_on_the_1_0_path() {
 // by its own test LA key, step-6 signed with the cert key, same bus key as the
 // host (ECDH symmetric). Auth + VID read SUCCEED, then dies on read-data-keys.
 pub(crate) struct DriveEmu {
-    /// Self-generated AACS 1.0 LA test anchor public half. A test threads
-    /// `la_x`/`la_y` into `run_cert_handshake_with_anchors` (production can't
-    /// sign for the real anchor); the private half signs `cert` once, in
-    /// `new`, and is not retained.
+    /// Public half of the synthetic AACS 1.0 LA anchor ([`test_util`]). A test
+    /// threads `la_x`/`la_y` into `run_cert_handshake_with_anchors`; the private
+    /// half signs `cert` once, in `new`.
     pub(crate) la_x: [u8; 20],
     pub(crate) la_y: [u8; 20],
     /// Drive long-term (certificate) keypair: its public half is embedded in
@@ -455,7 +454,7 @@ pub(crate) struct DriveEmu {
     lt_priv: [u8; 20],
     /// The 92-byte type-0x01 drive certificate (LA-signed, embeds the
     /// long-term public key).
-    cert: Vec<u8>,
+    pub(crate) cert: Vec<u8>,
     /// Ephemeral ECDH keypair — the "drive key point" the host multiplies
     /// against, and the drive's own half of the shared bus key.
     eph_priv: [u8; 20],
@@ -517,7 +516,8 @@ impl DriveEmu {
     }
 
     pub(crate) fn with_bec(bec: bool) -> Self {
-        let (la_priv, la_x, la_y) = generate_host_key_pair();
+        let la_priv = test_util::LA_KEY;
+        let (la_x, la_y) = test_util::la_anchor();
         let (lt_priv, lt_x, lt_y) = generate_host_key_pair();
         let (eph_priv, eph_x, eph_y) = generate_host_key_pair();
         let cert = v1_synth_cert(0x01, u8::from(bec), &lt_x, &lt_y, &la_priv);
@@ -2865,10 +2865,10 @@ fn drive_key_signature_failure_is_a_per_cert_reject() {
     let la = (&lax, &lay, &[0u8; 32], &[0u8; 32]);
     match attempt_one_cert(&mut emu, &dummy_cert(), 0, la, true, false) {
         CertOutcome::Reject {
-            code,
+            error,
             v1_drive_dead,
         } => {
-            assert_eq!(code, Error::AacsKeyVerify.code());
+            assert!(matches!(error, Error::AacsKeyVerify), "got {error:?}");
             assert!(
                 !v1_drive_dead,
                 "a step-6 failure must not mark the drive dead"
@@ -2893,10 +2893,10 @@ fn only_a_recognised_drive_cert_type_marks_the_1_0_drive_dead() {
         let la = (&AACS_LA_PUB_X, &AACS_LA_PUB_Y, &[0u8; 32], &[0u8; 32]);
         match attempt_one_cert(&mut t, &dummy_cert(), 0, la, true, false) {
             CertOutcome::Reject {
-                code,
+                error,
                 v1_drive_dead,
             } => {
-                assert_eq!(code, Error::AacsCertVerify.code());
+                assert!(matches!(error, Error::AacsCertVerify), "got {error:?}");
                 assert_eq!(v1_drive_dead, dead, "cert type {cert_type:#04x}");
             }
             _ => panic!("expected a per-cert Reject"),

@@ -1,0 +1,335 @@
+//! The certificate route: which source is asked, which certificate is sent, and the
+//! reason a failure gives.
+
+use super::tests::DriveEmu;
+use super::{test_util, v1_cert_fault};
+use crate::scsi::ScsiTransport;
+use crate::scsi::mock::{Ev, MockTransport, Reply, StopFake, agid_ledger};
+use crate::{AacsUnlocker, CertRouteFailure, HostCert, HostCertSupply, SupplyStopped, Unlocked};
+use std::collections::VecDeque;
+
+const A: [u8; 6] = [0xFF, 0xFF, 0x80, 0x00, 0x00, 0x0A];
+const B: [u8; 6] = [0xFF, 0xFF, 0x80, 0x00, 0x00, 0x0B];
+const C: [u8; 6] = [0xFF, 0xFF, 0x80, 0x00, 0x00, 0x0C];
+
+/// Key sources in order; `revoked` is the disc's list, `stop` a Stop in the next wait.
+#[derive(Default)]
+struct Sources {
+    left: VecDeque<Vec<HostCert>>,
+    asked: usize,
+    revoked: Vec<[u8; 6]>,
+    stop: bool,
+}
+
+impl Sources {
+    fn new(sources: Vec<Vec<HostCert>>) -> Self {
+        Sources {
+            left: sources.into(),
+            ..Default::default()
+        }
+    }
+    fn revoking(mut self, ids: &[[u8; 6]]) -> Self {
+        self.revoked = ids.to_vec();
+        self
+    }
+}
+
+impl HostCertSupply for Sources {
+    fn next_source(&mut self) -> Result<Option<Vec<HostCert>>, SupplyStopped> {
+        if self.stop {
+            return Err(SupplyStopped);
+        }
+        let next = self.left.pop_front();
+        self.asked += usize::from(next.is_some());
+        Ok(next)
+    }
+    fn is_revoked(&self, host_id: &[u8; 6]) -> bool {
+        self.revoked.contains(host_id)
+    }
+}
+
+fn route(
+    t: &mut dyn ScsiTransport,
+    sources: &mut Sources,
+) -> std::result::Result<Unlocked, CertRouteFailure> {
+    test_util::unlocker().unlock_from(t, sources)
+}
+
+/// A drive that serves everything once a login passes; the waits take no time.
+fn drive(setup: impl FnOnce(&mut DriveEmu)) -> StopFake<DriveEmu> {
+    let mut emu = DriveEmu::new();
+    emu.serve_data_keys = true;
+    setup(&mut emu);
+    StopFake::new(emu)
+}
+
+fn sent(t: &StopFake<DriveEmu>) -> Vec<Vec<u8>> {
+    t.inner.certs_sent.clone()
+}
+
+fn pauses(t: &StopFake<DriveEmu>) -> Vec<std::time::Duration> {
+    t.log
+        .iter()
+        .filter_map(|e| match e {
+            Ev::Pause(d) => Some(*d),
+            _ => None,
+        })
+        .collect()
+}
+
+const SECOND: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[test]
+fn a_source_that_opens_the_drive_is_the_last_one_asked() {
+    let a = test_util::host_cert(A, true);
+    let mut t = drive(|_| {});
+    let mut s = Sources::new(vec![vec![a.clone()], vec![test_util::host_cert(B, true)]]);
+    let out = route(&mut t, &mut s).expect("opened");
+    assert_eq!(out.vid, Some([0x5A; 16]));
+    assert!(out.bus_key.is_some());
+    assert_eq!(s.asked, 1);
+    assert_eq!(sent(&t), [a.certificate.clone()]);
+    assert!(pauses(&t).is_empty(), "no wait before the first attempt");
+    assert_eq!(agid_ledger(&t.log), (1, false));
+}
+
+/// Each check alone keeps a certificate from the drive. Everything else about it is right,
+/// the signature included.
+#[test]
+fn a_certificate_that_fails_one_check_is_never_sent() {
+    let (x, y) = test_util::la_anchor();
+    let spoil: [(&str, fn(&mut HostCert)); 5] = [
+        ("length", |hc| hc.certificate.truncate(91)),
+        ("type", |hc| {
+            hc.certificate[0] = 0x01;
+            test_util::sign(&mut hc.certificate);
+        }),
+        ("length field", |hc| {
+            hc.certificate[3] = 0x5B;
+            test_util::sign(&mut hc.certificate);
+        }),
+        ("LA signature", |hc| hc.certificate[91] ^= 1),
+        ("private key", |hc| {
+            hc.private_key = test_util::host_cert(B, true).private_key;
+        }),
+    ];
+    for (check, spoil) in spoil {
+        let mut hc = test_util::host_cert(A, true);
+        assert_eq!(v1_cert_fault(&hc, (&x, &y)), None);
+        spoil(&mut hc);
+        assert_eq!(v1_cert_fault(&hc, (&x, &y)), Some(check));
+        let mut t = MockTransport::always(Reply::TransportFault);
+        let r = route(&mut t, &mut Sources::new(vec![vec![hc]]));
+        assert_eq!(
+            r.unwrap_err(),
+            CertRouteFailure::NoUsableHostCert,
+            "{check}"
+        );
+        assert_eq!(t.calls(), 0, "{check}: no drive command");
+    }
+}
+
+/// An unusable certificate does not use up its source's turn.
+#[test]
+fn a_valid_certificate_behind_an_invalid_one_is_picked() {
+    let mut bad = test_util::host_cert(A, true);
+    bad.certificate[91] ^= 1;
+    let good = test_util::host_cert(B, true);
+    let mut t = drive(|_| {});
+    route(&mut t, &mut Sources::new(vec![vec![bad, good.clone()]])).expect("opened");
+    assert_eq!(sent(&t), [good.certificate.clone()]);
+}
+
+/// The real authority is the only one a normal unlocker trusts.
+#[test]
+fn a_normal_unlocker_does_not_trust_the_synthetic_authority() {
+    let mut t = MockTransport::always(Reply::TransportFault);
+    let mut s = Sources::new(vec![vec![test_util::host_cert(A, true)]]);
+    let r = AacsUnlocker::new(Vec::new()).unlock_from(&mut t, &mut s);
+    assert_eq!(r.unwrap_err(), CertRouteFailure::NoUsableHostCert);
+    assert_eq!(t.calls(), 0);
+}
+
+#[test]
+fn a_refused_source_is_not_asked_for_its_second_certificate() {
+    let [a, b, c] = [A, B, C].map(|id| test_util::host_cert(id, true));
+    let mut t = drive(|e| e.revoke_cert_sends = 1);
+    let mut s = Sources::new(vec![vec![a.clone(), b], vec![c.clone()]]);
+    route(&mut t, &mut s).expect("the second source opens the drive");
+    assert_eq!(sent(&t), [a.certificate.clone(), c.certificate.clone()]);
+    assert_eq!(pauses(&t), [SECOND]);
+    assert_eq!(agid_ledger(&t.log), (2, false));
+}
+
+/// A drive may refuse a certificate late: an empty drive certificate, or a failed step
+/// after the certificates, also passes the turn to the next source.
+#[test]
+fn a_late_failure_asks_the_next_source() {
+    let [a, b] = [A, B].map(|id| test_util::host_cert(id, true));
+    let mut t = drive(|e| e.zero_drive_cert_reads = 1);
+    route(
+        &mut t,
+        &mut Sources::new(vec![vec![a.clone()], vec![b.clone()]]),
+    )
+    .expect("the second source opens the drive");
+    assert_eq!(sent(&t).len(), 2);
+
+    let mut t = drive(|e| e.bad_step6_sig = true);
+    let r = route(&mut t, &mut Sources::new(vec![vec![a], vec![b]]));
+    assert_eq!(r.unwrap_err(), CertRouteFailure::HostCertRejected);
+    assert_eq!(sent(&t).len(), 2);
+    assert_eq!(agid_ledger(&t.log), (2, false));
+}
+
+#[test]
+fn a_certificate_on_the_disc_s_list_is_passed_over() {
+    let [a, b] = [A, B].map(|id| test_util::host_cert(id, true));
+    for sources in [
+        vec![vec![a.clone()], vec![b.clone()]],
+        vec![vec![a.clone(), b.clone()]],
+    ] {
+        let mut t = drive(|_| {});
+        let mut s = Sources::new(sources).revoking(&[A]);
+        route(&mut t, &mut s).expect("opened");
+        assert_eq!(sent(&t), [b.certificate.clone()]);
+    }
+}
+
+#[test]
+fn a_listed_certificate_is_sent_last_and_only_when_nothing_else_was() {
+    let [a, b] = [A, B].map(|id| test_util::host_cert(id, true));
+    // Nothing else exists: the first listed one is sent, once.
+    let mut t = drive(|_| {});
+    let mut s = Sources::new(vec![vec![a.clone()], vec![], vec![b.clone()]]).revoking(&[A, B]);
+    route(&mut t, &mut s).expect("this drive does not enforce the list");
+    assert_eq!(s.asked, 3, "every source is asked first");
+    assert_eq!(sent(&t), [a.certificate.clone()]);
+
+    let mut t = drive(|e| e.revoke_cert_sends = 9);
+    let mut s = Sources::new(vec![vec![a.clone()], vec![b.clone()]]).revoking(&[A, B]);
+    let r = route(&mut t, &mut s);
+    assert_eq!(r.unwrap_err(), CertRouteFailure::HostCertRejected);
+    assert_eq!(sent(&t), [a.certificate.clone()]);
+
+    // Another one was sent and refused: the listed one stays home.
+    let mut t = drive(|e| e.revoke_cert_sends = 9);
+    let mut s = Sources::new(vec![vec![a], vec![b.clone()]]).revoking(&[A]);
+    let r = route(&mut t, &mut s);
+    assert_eq!(r.unwrap_err(), CertRouteFailure::HostCertRejected);
+    assert_eq!(sent(&t), [b.certificate.clone()]);
+}
+
+#[test]
+fn the_pick_prefers_unlisted_then_bus_encryption_capable_then_the_source_s_order() {
+    let plain = test_util::host_cert(A, false);
+    let [first, second] = [B, C].map(|id| test_util::host_cert(id, true));
+    let all = vec![plain.clone(), first.clone(), second.clone()];
+    let cases: [(Vec<HostCert>, &[[u8; 6]], &HostCert); 4] = [
+        (all.clone(), &[], &first),
+        (all.clone(), &[B], &second),
+        (all, &[B, C], &plain),
+        (vec![plain.clone()], &[], &plain),
+    ];
+    for (certs, revoked, want) in cases {
+        let mut t = drive(|_| {});
+        let mut s = Sources::new(vec![certs]).revoking(revoked);
+        route(&mut t, &mut s).expect("opened");
+        assert_eq!(sent(&t), [want.certificate.clone()], "{revoked:02x?}");
+    }
+}
+
+/// A failure no other certificate can cure ends the route with its own reason.
+#[test]
+fn a_failure_of_the_drive_does_not_ask_the_next_source() {
+    let sources = || {
+        Sources::new(vec![
+            vec![test_util::host_cert(A, true)],
+            vec![test_util::host_cert(B, true)],
+        ])
+    };
+    let cases: [(fn(&mut DriveEmu), CertRouteFailure); 4] = [
+        (|e| e.cert[60] ^= 1, CertRouteFailure::DriveCertInvalid),
+        (|e| e.cert[0] = 0x11, CertRouteFailure::DriveCertInvalid),
+        (|e| e.bad_vid_mac = true, CertRouteFailure::VidUnavailable),
+        (|e| e.fault_on_vid_read = true, CertRouteFailure::Transport),
+    ];
+    for (setup, want) in cases {
+        let mut t = drive(setup);
+        let mut s = sources();
+        assert_eq!(route(&mut t, &mut s).unwrap_err(), want);
+        assert_eq!((s.asked, sent(&t).len()), (1, 1), "{want:?}");
+        assert_eq!(agid_ledger(&t.log), (1, false), "{want:?}");
+    }
+
+    let mut t = MockTransport::always(Reply::illegal_request());
+    let mut s = sources();
+    let r = route(&mut t, &mut s);
+    assert_eq!(r.unwrap_err(), CertRouteFailure::DriveFault, "no AGID");
+    assert_eq!(
+        (s.asked, t.calls()),
+        (1, 5),
+        "4 invalidations, 1 allocation"
+    );
+}
+
+#[test]
+fn the_same_certificate_from_two_sources_is_sent_once() {
+    let a = test_util::host_cert(A, true);
+    let mut t = drive(|e| e.revoke_cert_sends = 9);
+    let mut s = Sources::new(vec![vec![a.clone()], vec![a.clone()]]);
+    let r = route(&mut t, &mut s);
+    assert_eq!(r.unwrap_err(), CertRouteFailure::HostCertRejected);
+    assert_eq!(s.asked, 2);
+    assert_eq!(sent(&t), [a.certificate.clone()]);
+    assert!(pauses(&t).is_empty(), "no wait for an attempt not made");
+}
+
+#[test]
+fn at_most_three_attempts_reach_the_drive_a_second_apart() {
+    let mut t = drive(|e| e.revoke_cert_sends = 9);
+    let mut s = Sources::new(
+        (0..5)
+            .map(|i| vec![test_util::host_cert([0, 0, 0, 0, 0, i], true)])
+            .collect(),
+    );
+    let r = route(&mut t, &mut s);
+    assert_eq!(r.unwrap_err(), CertRouteFailure::HostCertRejected);
+    assert_eq!((s.asked, sent(&t).len()), (3, 3));
+    assert_eq!(pauses(&t), [SECOND; 2]);
+    assert_eq!(agid_ledger(&t.log), (3, false));
+}
+
+#[test]
+fn no_certificate_at_all_is_its_own_reason() {
+    for sources in [vec![], vec![vec![], vec![]]] {
+        let mut t = MockTransport::always(Reply::TransportFault);
+        let r = route(&mut t, &mut Sources::new(sources));
+        assert_eq!(r.unwrap_err(), CertRouteFailure::NoHostCert);
+        assert_eq!(t.calls(), 0);
+    }
+}
+
+#[test]
+fn a_stop_ends_the_route_in_a_source_s_wait_and_between_attempts() {
+    let mut s = Sources::new(vec![]);
+    s.stop = true;
+    let mut t = drive(|_| {});
+    assert_eq!(
+        route(&mut t, &mut s).unwrap_err(),
+        CertRouteFailure::Stopped
+    );
+    assert!(t.log.is_empty());
+
+    let mut t = drive(|e| e.revoke_cert_sends = 1);
+    t.cancel_on_pause = true;
+    let mut s = Sources::new(vec![
+        vec![test_util::host_cert(A, true)],
+        vec![test_util::host_cert(B, true)],
+    ]);
+    assert_eq!(
+        route(&mut t, &mut s).unwrap_err(),
+        CertRouteFailure::Stopped
+    );
+    assert_eq!(sent(&t).len(), 1);
+    assert_eq!(t.log.last(), Some(&Ev::PauseRefused(SECOND)));
+}

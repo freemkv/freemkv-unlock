@@ -5,6 +5,8 @@
 ### Changed
 
 - A host certificate is no longer printed in debug output, only its length.
+- New `AacsUnlocker::unlock_from`: the AACS login takes host certificates from one key source at a time and asks the next only when the drive was not opened. Each source gives one certificate, checked before it is sent (length, type, AACS LA signature, private key) and passed over when it is on the disc's revocation list. A failure says what went wrong (`CertRouteFailure`): no certificate, none valid, refused by the drive, a bad drive certificate, no login, no Volume ID.
+- The log shows the drive's own answer (sense) when it refuses a host certificate.
 
 ## [1.8.15] — 2026-12-30
 

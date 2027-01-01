@@ -14,6 +14,10 @@ publish = false
 # `is_unlock_read_buffer`) for the bdemu test-emulator, which impersonates an
 # ld-unlockable drive. Real clients never enable it and keep the generic API.
 emulation = []
+# Off by default, for dev-dependencies only: synthetic AACS certificates and an unlocker
+# that trusts the synthetic authority that signed them (`test_util`). A release build
+# never enables it, so it knows only the real authority.
+test-util = []
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

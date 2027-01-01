@@ -41,6 +41,12 @@ use scsi::ScsiTransport;
 // own dispatch list and injects each one's deps at construction (certs → AACS)
 // — no central factory to thread another unlocker's config through.
 pub use aacs::AacsUnlocker;
+// The certificate route asked source by source: what it takes, and why it failed.
+pub use aacs::{CertRouteFailure, HostCertSupply, SupplyStopped};
+// Synthetic certificates for the tests of this crate and of its consumer.
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub use aacs::test_util;
 // Keypair-validity check for a stored AACS 1.0 host cert (`priv·G ==
 // cert_pub_key`), for the key service's host-cert health gate.
 pub use aacs::aacs1_keypair_matches;

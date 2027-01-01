@@ -416,6 +416,26 @@ fn unsupported_firmware_is_not_armed() {
     assert!(!t.sent_a_set(), "no recipe SET on unsupported firmware");
 }
 
+/// The route over key sources keeps the opt-in arm: an Encryption=off recipe needs no
+/// certificate, so no source is asked; a dead bus under it is a dead bus.
+#[test]
+fn unlock_from_keeps_the_opt_in_arm() {
+    struct Unasked;
+    impl HostCertSupply for Unasked {
+        fn next_source(&mut self) -> Result<Option<Vec<HostCert>>, SupplyStopped> {
+            panic!("an armed drive needs no certificate");
+        }
+    }
+    let armed = AacsUnlocker::new(vec![]).arm_before_unlock(ArmRecipe::BypassBd);
+    let mut t = FwFront::new(vid_reply([0x42; 16]));
+    let out = armed.unlock_from(&mut t, &mut Unasked).expect("unlocked");
+    assert_eq!((out.vid, out.bus_key), (Some([0x42; 16]), None));
+    let mut t = FwFront::new(vid_reply([0x42; 16]));
+    t.dead_after_identity = true;
+    let r = armed.unlock_from(&mut t, &mut Unasked);
+    assert_eq!(r.unwrap_err(), CertRouteFailure::Transport);
+}
+
 /// A dead bus mid-arm aborts the whole unlock, with or without certs.
 #[test]
 fn dead_bus_during_arm_aborts_the_unlock() {

@@ -7,11 +7,15 @@
 
 mod error;
 mod handshake;
+mod supply;
 
 /// Keypair-validity check for a stored AACS 1.0 host cert (`priv·G ==
 /// cert_pub_key`). Exposed for the key service, which must refuse to serve a
 /// cert whose stored private key doesn't match its certificate.
 pub use handshake::aacs1_keypair_matches;
+#[cfg(any(test, feature = "test-util"))]
+pub use handshake::test_util;
+pub use supply::{CertRouteFailure, HostCertSupply, SupplyStopped};
 
 use aes::Aes128;
 use aes::cipher::{Array, BlockCipherDecrypt, KeyInit};
@@ -47,8 +51,8 @@ pub struct AacsUnlocker {
     /// under. Production verifies against the real compiled-in anchor, which no
     /// synthetic drive emulator can sign for, so the end-to-end unlock tests
     /// drive the handshake under a test anchor instead. `None` in every real
-    /// build (the field does not exist off `cfg(test)`).
-    #[cfg(test)]
+    /// build (the field exists only under `cfg(test)` and the `test-util` feature).
+    #[cfg(any(test, feature = "test-util"))]
     test_v1_anchor: Option<([u8; 20], [u8; 20])>,
 }
 
@@ -57,14 +61,14 @@ impl AacsUnlocker {
         AacsUnlocker {
             host_certs,
             arm: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             test_v1_anchor: None,
         }
     }
 
     /// TEST-ONLY: run the cert AKE under a self-generated AACS 1.0 LA anchor
     /// (see [`AacsUnlocker::test_v1_anchor`]).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn with_test_v1_anchor(mut self, la_x: [u8; 20], la_y: [u8; 20]) -> Self {
         self.test_v1_anchor = Some((la_x, la_y));
         self
@@ -77,7 +81,7 @@ impl AacsUnlocker {
         &self,
         scsi: &mut dyn ScsiTransport,
     ) -> std::result::Result<handshake::CertHandshake, UnlockError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         if let Some((ax, ay)) = self.test_v1_anchor {
             // v2 anchor is unused here: allow_p256 = false keeps the native 2.0
             // path off, so a zeroed placeholder is never read.
@@ -91,6 +95,47 @@ impl AacsUnlocker {
             );
         }
         handshake::run_cert_handshake(scsi, &self.host_certs)
+    }
+
+    /// Remove AACS bus encryption with certificates from `supply` (the list given to
+    /// [`AacsUnlocker::new`] is not used). Each source is asked only when the ones before
+    /// it did not open the drive, and gives one certificate: the best of those that pass
+    /// every host-side check. At most three reach the drive. The caller has established
+    /// that the disc is AACS. An opted-in arm works as in [`Unlocker::unlock`].
+    pub fn unlock_from(
+        &self,
+        scsi: &mut dyn ScsiTransport,
+        supply: &mut dyn HostCertSupply,
+    ) -> std::result::Result<Unlocked, CertRouteFailure> {
+        // The arm and the bare VID read fail only on a dead bus.
+        if self
+            .maybe_arm(scsi)
+            .map_err(|_| CertRouteFailure::Transport)?
+        {
+            let vid = crate::vid::read_aacs_vid(scsi).map_err(|_| CertRouteFailure::Transport)?;
+            return Ok(Unlocked { vid, bus_key: None });
+        }
+        self.run_route(scsi, supply).map(unlocked)
+    }
+
+    /// [`handshake::run_cert_route`] under the production rules; a test may override the
+    /// AACS 1.0 anchor, as in [`AacsUnlocker::run_handshake`].
+    fn run_route(
+        &self,
+        scsi: &mut dyn ScsiTransport,
+        supply: &mut dyn HostCertSupply,
+    ) -> std::result::Result<handshake::CertHandshake, CertRouteFailure> {
+        #[cfg(any(test, feature = "test-util"))]
+        if let Some((ax, ay)) = &self.test_v1_anchor {
+            return handshake::run_cert_route_with_anchors(
+                scsi,
+                supply,
+                (ax, ay),
+                (&[0u8; 32], &[0u8; 32]),
+                false,
+            );
+        }
+        handshake::run_cert_route(scsi, supply)
     }
 
     /// Opt IN (off by default) to arming a freemkv drive with `recipe` via
@@ -147,6 +192,28 @@ impl AacsUnlocker {
     }
 }
 
+// What a completed handshake learned, as the unlock contract reports it.
+fn unlocked(h: handshake::CertHandshake) -> Unlocked {
+    // A UHD disc whose bus-key fetch the drive refused (non-transport) has no
+    // read_data_key but its error code; without this line it would look like an
+    // AACS 1.0 disc.
+    if h.read_data_key.is_none()
+        && let Some(code) = h.read_data_key_err
+    {
+        tracing::info!(
+            target: "freemkv::disc",
+            phase = "read_data_key_dropped",
+            error_code = code,
+            "AACS auth + VID succeeded but the drive served no read_data_key (bus key); \
+             unlock reports bus_key: None"
+        );
+    }
+    Unlocked {
+        vid: Some(h.volume_id),
+        bus_key: h.read_data_key,
+    }
+}
+
 impl Unlocker for AacsUnlocker {
     fn name(&self) -> &'static str {
         "AACS"
@@ -176,26 +243,7 @@ impl Unlocker for AacsUnlocker {
             // No host cert to authenticate with — fall through.
             return Ok(None);
         }
-        crate::fallthrough(self.run_handshake(scsi).map(|h| {
-            // A UHD disc whose bus-key fetch the drive refused (non-transport)
-            // returns Ok with read_data_key: None + read_data_key_err: Some —
-            // otherwise indistinguishable from an AACS-1.0 disc. Surface it.
-            if h.read_data_key.is_none()
-                && let Some(code) = h.read_data_key_err
-            {
-                tracing::info!(
-                    target: "freemkv::disc",
-                    phase = "read_data_key_dropped",
-                    error_code = code,
-                    "AACS auth + VID succeeded but the drive served no read_data_key (bus key); \
-                     unlock reports bus_key: None"
-                );
-            }
-            Unlocked {
-                vid: Some(h.volume_id),
-                bus_key: h.read_data_key,
-            }
-        }))
+        crate::fallthrough(self.run_handshake(scsi).map(unlocked))
     }
 }
 
