@@ -92,16 +92,18 @@ pub struct HostCert {
     pub certificate_v2: Option<Vec<u8>>,
 }
 
-// Manual Debug: `private_key`/`private_key_v2` are the raw host private keys —
-// they must never reach a log in plaintext; presence (Some/None) of the v2 key
-// stays observable. Mirrors the redacting Debug on AacsAuth/Unlocked.
+// Manual Debug: neither the private keys nor the certificates may reach a log, as the
+// service that gives them out forbids it. Lengths and presence (Some/None) stay observable.
 impl std::fmt::Debug for HostCert {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HostCert")
             .field("private_key", &"[redacted]")
-            .field("certificate", &self.certificate)
+            .field("certificate_len", &self.certificate.len())
             .field("private_key_v2", &self.private_key_v2.map(|_| "[redacted]"))
-            .field("certificate_v2", &self.certificate_v2)
+            .field(
+                "certificate_v2_len",
+                &self.certificate_v2.as_ref().map(|c| c.len()),
+            )
             .finish()
     }
 }

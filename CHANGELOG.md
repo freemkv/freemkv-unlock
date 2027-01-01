@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.8.16] — UNRELEASED
+
+### Changed
+
+- A host certificate is no longer printed in debug output, only its length.
+
 ## [1.8.15] — 2026-12-30
 
 ### Fixed

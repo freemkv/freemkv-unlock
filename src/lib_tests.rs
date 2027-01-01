@@ -152,16 +152,15 @@ fn unlocked_zeroizes_on_drop() {
     assert_zeroize_on_drop::<Unlocked>();
 }
 
-// `private_key`/`private_key_v2` are the raw host private keys; `Debug` must
-// NOT print those bytes. Restoring `#[derive(Debug)]` renders the byte
-// arrays (e.g. 0xAB → 171 / 0xCD → 205), turning this test red.
+// `Debug` must print neither the host private keys nor the certificates. A derived one
+// renders the byte arrays (0xAB → 171, 0xCD → 205, 0xBE → 190, 0xEF → 239).
 #[test]
-fn host_cert_debug_redacts_private_keys() {
+fn host_cert_debug_redacts_keys_and_certificates() {
     let c = HostCert {
         private_key: [0xAB; 20],
-        certificate: vec![0x01, 0x02],
+        certificate: vec![0xBE; 92],
         private_key_v2: Some([0xCD; 32]),
-        certificate_v2: None,
+        certificate_v2: Some(vec![0xEF; 132]),
     };
     let s = format!("{c:?}");
     assert!(!s.contains("171"), "private_key bytes must not appear: {s}");
@@ -169,6 +168,11 @@ fn host_cert_debug_redacts_private_keys() {
         !s.contains("205"),
         "private_key_v2 bytes must not appear: {s}"
     );
+    assert!(
+        !s.contains("190") && !s.contains("239"),
+        "certificate bytes must not appear: {s}"
+    );
+    assert!(s.contains("92") && s.contains("132"), "lengths stay: {s}");
     assert!(s.contains("[redacted]"), "must mark redaction: {s}");
     // Presence of the v2 key stays observable.
     assert!(
