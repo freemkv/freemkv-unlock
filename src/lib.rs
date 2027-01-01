@@ -50,6 +50,8 @@ pub use aacs::test_util;
 // Keypair-validity check for a stored AACS 1.0 host cert (`priv·G ==
 // cert_pub_key`), for the key service's host-cert health gate.
 pub use aacs::aacs1_keypair_matches;
+// Every check the login makes on a v1 host certificate, for a test of a live key service.
+pub use aacs::aacs1_host_cert_fault;
 pub use css::DvdUnlocker;
 // The ergonomic firmware-control surface (typed grammar + recipes).
 pub use firmware::{

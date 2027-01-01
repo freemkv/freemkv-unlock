@@ -1851,6 +1851,12 @@ fn v1_cert_fault(hc: &crate::HostCert, la: (&[u8; 20], &[u8; 20])) -> Option<&'s
     }
 }
 
+/// The name of the first check an AACS 1.0 host certificate fails (length, type, length field,
+/// signature by the built-in AACS LA key, private key), or `None` when a drive can accept it.
+pub fn aacs1_host_cert_fault(hc: &crate::HostCert) -> Option<&'static str> {
+    v1_cert_fault(hc, (&AACS_LA_PUB_X, &AACS_LA_PUB_Y))
+}
+
 /// The one certificate of a source that may be sent, and whether the disc's revocation
 /// list names it. Among the valid ones: not listed before listed, then Bus Encryption
 /// Capable before not (a capable drive refuses a host that is not), then the source's order.

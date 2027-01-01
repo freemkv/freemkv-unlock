@@ -2,7 +2,7 @@
 //! reason a failure gives.
 
 use super::tests::DriveEmu;
-use super::{test_util, v1_cert_fault};
+use super::{aacs1_host_cert_fault, test_util, v1_cert_fault};
 use crate::scsi::ScsiTransport;
 use crate::scsi::mock::{Ev, MockTransport, Reply, StopFake, agid_ledger};
 use crate::{AacsUnlocker, CertRouteFailure, HostCert, HostCertSupply, SupplyStopped, Unlocked};
@@ -102,6 +102,9 @@ fn a_source_that_opens_the_drive_is_the_last_one_asked() {
 /// the signature included.
 #[test]
 fn a_certificate_that_fails_one_check_is_never_sent() {
+    // Signed by the tests' own LA, which the built-in key must not accept.
+    let foreign = aacs1_host_cert_fault(&test_util::host_cert(A, true));
+    assert_eq!(foreign, Some("LA signature"));
     let (x, y) = test_util::la_anchor();
     let spoil: [(&str, Spoil); 5] = [
         ("length", |hc| hc.certificate.truncate(91)),
