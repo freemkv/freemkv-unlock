@@ -105,7 +105,10 @@ jobs:
       - uses: actions/checkout@v7
         with:
           path: freemkv-unlock
+      - uses: ./freemkv-unlock/.github/actions/c-compiler
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        env:
+          TMPDIR: ${{ runner.temp }}
         with:
           toolchain: ${{ needs.resolve-msrv.outputs.v }}
       - uses: Swatinem/rust-cache@v2
@@ -127,9 +130,12 @@ jobs:
       - uses: actions/checkout@v7
         with:
           path: freemkv-unlock
+      - uses: ./freemkv-unlock/.github/actions/c-compiler
       # clippy runs on stable (matches ci.yml's lint job); build/test stay on
       # the MSRV pin. See ci.yml for why the lint toolchain need not be the MSRV.
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        env:
+          TMPDIR: ${{ runner.temp }}
         with:
           toolchain: stable
           components: clippy
@@ -146,27 +152,24 @@ jobs:
   # without this they are first built at release time.
   windows-build:
     needs: resolve-msrv
-    # Our Macs cross-compile it when CI_NATIVE lists windows-build.
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_NATIVE), ',windows-build,') && '["self-hosted","native","macOS","ARM64"]' || '"windows-latest"') }}
+    # On Windows itself: the Mac runners have no cargo-xwin.
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
         with:
           path: freemkv-unlock
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        env:
+          TMPDIR: ${{ runner.temp }}
         with:
           toolchain: ${{ needs.resolve-msrv.outputs.v }}
-      # Our Macs have cargo-xwin and Microsoft's SDK.
-      - if: runner.os == 'macOS'
-        run: |
-          rustup target add x86_64-pc-windows-msvc --toolchain ${{ needs.resolve-msrv.outputs.v }}
-          { echo XWIN=xwin; echo "WIN_FLAGS=--target x86_64-pc-windows-msvc"; } >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: freemkv-unlock
-      - run: cargo ${XWIN:-} build --release --tests ${WIN_FLAGS:-}
+      - run: cargo build --release --tests
         shell: bash
         working-directory: freemkv-unlock
       # The emulation feature compiles nowhere else on this platform.
-      - run: cargo ${XWIN:-} build --release --tests --all-features ${WIN_FLAGS:-}
+      - run: cargo build --release --tests --all-features
         shell: bash
         working-directory: freemkv-unlock
