@@ -1453,6 +1453,10 @@ fn verify_cert_accepts_a_genuine_la_signed_host_cert() {
         verify_cert(&cert),
         "the landed AACS 1.0 LA anchor must verify a genuine LA-signed cert"
     );
+    // The public check has the same anchor, so only the key, another host's, is at fault.
+    let mut hc = test_util::host_cert([0; 6], true);
+    hc.certificate = cert;
+    assert_eq!(aacs1_host_cert_fault(&hc), Some("private key"));
 }
 
 // AACS 2.0 (P-256) host-cert handshake — live-path proofs under a self-generated test LA
