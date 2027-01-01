@@ -95,7 +95,9 @@ fn a_source_that_opens_the_drive_is_the_last_one_asked() {
     assert_eq!(s.asked, 1);
     assert_eq!(sent(&t), [&a.certificate[..]]);
     assert!(pauses(&t).is_empty(), "no wait before the first attempt");
-    assert_eq!(agid_ledger(&t.log), (1, false));
+    // A Bus-Encryption-Capable drive logs in twice: once for the Volume ID, once for the
+    // data keys (the VID read ends the first login, MMC-6 4.22.4.2).
+    assert_eq!(agid_ledger(&t.log), (2, false));
 }
 
 /// Each check alone keeps a certificate from the drive. Everything else about it is right,
@@ -166,7 +168,8 @@ fn a_refused_source_is_not_asked_for_its_second_certificate() {
     route(&mut t, &mut s).expect("the second source opens the drive");
     assert_eq!(sent(&t), [a.certificate.clone(), c.certificate.clone()]);
     assert_eq!(pauses(&t), [SECOND]);
-    assert_eq!(agid_ledger(&t.log), (2, false));
+    // One login for the refused A, then two for C (Volume ID, then data keys).
+    assert_eq!(agid_ledger(&t.log), (3, false));
 }
 
 /// A drive may refuse a certificate late: an empty drive certificate, or a failed step

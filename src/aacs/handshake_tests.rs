@@ -3316,7 +3316,9 @@ fn agid_released_before_p256_fallthrough() {
         t.log.get(v + 1)
     );
     let (allocs, held) = agid_ledger(&t.log);
-    assert_eq!((allocs, held), (2, false), "one release per allocation");
+    // Three logins: the 1.0 AKE (VID MAC fails), then the P-256 AKE for the Volume ID, then
+    // a second P-256 login for the data keys. One release per allocation.
+    assert_eq!((allocs, held), (3, false), "one release per allocation");
 }
 
 // UT5, AACS half (stop-design-v5 §5.2): "zero invalidate CDBs after a cancel"
