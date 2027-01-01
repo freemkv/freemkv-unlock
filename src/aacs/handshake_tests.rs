@@ -490,8 +490,10 @@ pub(crate) struct DriveEmu {
     /// When set, the VID read returns a GOOD-status VID with a CORRUPTED MAC
     /// (Error::AacsVidMac), for the post-auth VID/MAC-failure paths.
     pub(crate) bad_vid_mac: bool,
+    /// Set once the Volume ID is served: a later login is the one for the data keys.
+    pub(crate) vid_read: bool,
     /// Every 92-byte host cert the host shipped at SEND KEY format 0x01
-    /// (step 4), in order. Lets a test assert a locally-skipped cert never
+    /// (step 4) before the Volume ID was read, in order. Lets a test assert a locally-skipped cert never
     /// reached the drive at all (no wasted round-trip).
     pub(crate) certs_sent: Vec<Vec<u8>>,
     /// Reject this many initial SEND KEY format-0x01 cert-sends with a
@@ -542,6 +544,7 @@ impl DriveEmu {
             serve_zero_data_keys: false,
             fault_on_vid_read: false,
             bad_vid_mac: false,
+            vid_read: false,
             certs_sent: Vec::new(),
             revoke_cert_sends: 0,
             bad_step6_sig: false,
@@ -611,7 +614,9 @@ impl ScsiTransport for DriveEmu {
                     // drive signs it at step 6) and record the cert bytes so a
                     // test can prove a locally-skipped cert never got here.
                     self.host_nonce.copy_from_slice(&data[4..24]);
-                    self.certs_sent.push(data[24..116].to_vec());
+                    if !self.vid_read {
+                        self.certs_sent.push(data[24..116].to_vec());
+                    }
                     if self.certs_sent.len() <= self.revoke_cert_sends {
                         // Revoke this cert: CHECK CONDITION / 6F/00.
                         let mut sense = [0u8; 32];
@@ -660,7 +665,9 @@ impl ScsiTransport for DriveEmu {
                             sense: None,
                         });
                     }
-                    let bus = self.bus_key.expect("bus key derived at step 8");
+                    // MMC-6 4.22.4.2: the drive ends the login with this read.
+                    let bus = self.bus_key.take().expect("bus key derived at step 8");
+                    self.vid_read = true;
                     let mut mac = aes_cmac_16(&self.vid, &bus);
                     if self.bad_vid_mac {
                         mac[0] ^= 0xFF; // corrupt the MAC → Error::AacsVidMac
@@ -669,6 +676,16 @@ impl ScsiTransport for DriveEmu {
                     r[4..20].copy_from_slice(&self.vid);
                     r[20..36].copy_from_slice(&mac);
                     ok(r, data)
+                }
+                // format 0x84 after the login has ended: refused (6F/01, KEY NOT PRESENT).
+                _ if self.bus_key.take().is_none() => {
+                    let mut sense = [0u8; 32];
+                    (sense[2], sense[12], sense[13]) = (0x05, 0x6F, 0x01);
+                    Ok(crate::scsi::ScsiResult {
+                        status: crate::scsi::SCSI_STATUS_CHECK_CONDITION,
+                        bytes_transferred: 0,
+                        sense,
+                    })
                 }
                 // format 0x84 read-data-keys: the bus dies here, unless
                 // the test opted into a full success path.
@@ -3125,18 +3142,18 @@ fn is_vid_read(c: &[u8]) -> bool {
     c[0] == crate::scsi::SCSI_READ_DISC_STRUCTURE && c[7] == 0x80
 }
 
-/// Asserts one allocation, released exactly once through `execute_cleanup`.
-fn assert_released_once(case: &str, log: &[Ev]) {
+/// Asserts `logins` allocations, each released exactly once through `execute_cleanup`.
+fn assert_released_once(case: &str, log: &[Ev], logins: usize) {
     let (allocs, held) = agid_ledger(log);
-    assert_eq!(allocs, 1, "{case}: one allocation");
+    assert_eq!(allocs, logins, "{case}: allocations");
     assert!(!held, "{case}: the AGID is released on the way out");
     let rel = log
         .iter()
         .filter(|e| matches!(e, Ev::Cleanup(c) if is_agid_release(c)));
     assert_eq!(
         rel.count(),
-        1,
-        "{case}: exactly one release, via execute_cleanup"
+        logins,
+        "{case}: one release each, via execute_cleanup"
     );
 }
 
@@ -3196,7 +3213,9 @@ fn agid_released_exactly_once_on_every_ake_error_v1() {
         t.cancel_after = cancel_after;
         let o = attempt_one_cert(&mut t, &hc, 0, (&lx, &ly, &[0; 32], &[0; 32]), true, false);
         assert_eq!(outcome_name(&o), want, "{case}");
-        assert_released_once(case, &t.log);
+        // The data keys need a second login.
+        let logins = 1 + usize::from(matches!(case, "data-key dead bus" | "success"));
+        assert_released_once(case, &t.log, logins);
     }
 }
 
@@ -3262,7 +3281,7 @@ fn agid_released_exactly_once_on_every_ake_error_v2() {
         let la = (&[0u8; 20], &[0u8; 20], &la_x, &la_y);
         let o = attempt_one_cert(&mut t, &hc, 0, la, false, true);
         assert_eq!(outcome_name(&o), want, "{case}");
-        assert_released_once(case, &t.log);
+        assert_released_once(case, &t.log, 1);
     }
 }
 
