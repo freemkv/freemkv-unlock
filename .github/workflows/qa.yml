@@ -37,6 +37,10 @@ permissions:
 
 # Runner: CI_NATIVE is tried before CI_LINUX_ARM; CI_MAC_ARM picks macOS legs (comma-separated, no
 # spaces). Entries are the names runs-on tests, not always job ids. Unlisted and forks: GitHub.
+env:
+  RUSTUP_UPDATE_ROOT: https://static.rust-lang.org/rustup
+  RUSTUP_INIT_SKIP_SUDO_CHECK: "yes"
+
 jobs:
   # Single source of truth for the MSRV — see ci.yml. Jobs that build/test AT
   # the MSRV read `needs.resolve-msrv.outputs.v` from Cargo.toml's rust-version;
