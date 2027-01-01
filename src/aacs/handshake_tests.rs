@@ -209,7 +209,9 @@ fn transport_fault_aborts_the_cert_loop_immediately() {
     // attempt would show up as more calls AND a 1 s backoff.
     assert_eq!(t.calls(), 5, "must not try the remaining certs");
     assert!(
-        started.elapsed() < std::time::Duration::from_millis(500),
+        // Well under the 1 s per-cert backoff this guards against; the margin is wide so
+        // coverage instrumentation's slowdown cannot turn a no-backoff run into a failure.
+        started.elapsed() < std::time::Duration::from_millis(900),
         "must not have slept through a per-cert backoff"
     );
 }
