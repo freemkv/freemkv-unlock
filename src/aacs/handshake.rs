@@ -14,38 +14,31 @@ use num_traits::{One, Zero};
 use sha1::{Digest, Sha1};
 use zeroize::Zeroizing;
 
-// Map a SCSI-layer error onto a cert/key-specific code, unless it's a
-// transport-layer wedge (replug/power-cycle) — else the operator gets sent
-// down a keydb/host-cert rabbit hole for what is really a dead transport.
+/// Map a failed login step to its own error, and log the drive's answer, which that error does
+/// not carry. A dead bus stays a dead bus: it is no refusal.
 fn handshake_err(err: Error, fallback: Error) -> Error {
     if err.is_scsi_transport_failure() {
-        err
-    } else {
-        fallback
+        return err;
     }
-}
-
-/// [`handshake_err`] for the two steps at which the drive judges the host certificate. It
-/// logs the sense of the refusal, which the mapped error does not carry.
-fn cert_step_err(err: Error, fallback: Error) -> Error {
     if let Error::Scsi {
+        opcode,
         status,
         sense: Some(sense),
-        ..
     } = &err
     {
         tracing::info!(
             target: "freemkv::disc",
-            phase = "host_cert_refused",
+            phase = "aacs_step_refused",
             error_code = fallback.code(),
+            opcode = *opcode,
             status = *status,
             sense_key = sense.sense_key,
             asc = sense.asc,
             ascq = sense.ascq,
-            "the drive refused the host certificate"
+            "the drive refused a step of the AACS login"
         );
     }
-    handshake_err(err, fallback)
+    fallback
 }
 
 fn scsi_read(session: &mut dyn ScsiTransport, cdb: &[u8], len: usize) -> Result<Vec<u8>> {
@@ -1040,7 +1033,7 @@ impl V1Fail {
 
 /// [`aacs_authenticate_with_anchor`] keeping the [`V1Fail`] distinction. On
 /// success the AGID comes back still held in its [`AgidGuard`], which the caller
-/// hands to [`finish_auth`]; on any failure the guard has already released it.
+/// hands to [`read_vid`]; on any failure the guard has already released it.
 fn aacs1_ake<'a>(
     session: &'a mut (dyn ScsiTransport + 'a),
     host_priv_key: &[u8; 20],
@@ -1097,12 +1090,12 @@ fn aacs_authenticate_with_agid(
     send_buf[24..116].copy_from_slice(&host_cert[..92]);
 
     let cdb = cdb_send_key(agid, 0x01, 116);
-    scsi_write(session, &cdb, &send_buf).map_err(|e| cert_step_err(e, Error::AacsCertRejected))?;
+    scsi_write(session, &cdb, &send_buf).map_err(|e| handshake_err(e, Error::AacsCertRejected))?;
 
     // Step 5: Read drive certificate + nonce (REPORT KEY format 0x01)
     let cdb = cdb_report_key(agid, 0x01, 116);
     let response =
-        scsi_read(session, &cdb, 116).map_err(|e| cert_step_err(e, Error::AacsCertRead))?;
+        scsi_read(session, &cdb, 116).map_err(|e| handshake_err(e, Error::AacsCertRead))?;
 
     let mut drive_nonce = [0u8; 20];
     let mut drive_cert = [0u8; 92];
@@ -1508,49 +1501,50 @@ enum FinishErr {
     VidUnavailable,
 }
 
-/// Read the Volume ID + data keys for a completed auth and assemble the finished
-/// [`CertHandshake`]. Takes the AGID's guard and so releases it on EVERY exit,
-/// including success (nothing downstream needs the AGID once the VID and data
-/// keys are read) and before the caller's P-256 fall-through. `idx` is for log
-/// correlation only.
-fn finish_auth(
+/// Read the Volume ID with a completed login, and say whether the drive is Bus Encryption
+/// Capable. MMC-6 4.22.4.2: the drive ends the login with this read, so nothing more can be
+/// asked with its AGID, which the guard releases. `idx` is for log correlation only.
+fn read_vid(
     mut guard: AgidGuard<'_>,
     mut auth: AacsAuth,
     idx: usize,
-) -> std::result::Result<CertHandshake, FinishErr> {
+) -> std::result::Result<([u8; 16], bool), FinishErr> {
     debug_assert_eq!(guard.agid(), auth.agid, "the guard holds this auth's AGID");
-    let scsi: &mut dyn ScsiTransport = &mut *guard;
-    let volume_id = match read_volume_id(scsi, &mut auth) {
-        Ok(vid) => vid,
-        Err(e) => {
-            let transport = e.is_scsi_transport_failure();
-            let vid_mac = matches!(e, Error::AacsVidMac);
-            tracing::debug!(
-                target: "freemkv::disc",
-                phase = "handshake_vid_read_failed",
-                cert_index = idx,
-                error_code = e.code(),
-                transport_failure = transport,
-                "auth ok but volume ID read failed"
-            );
-            // The guard releases the AGID on this return.
-            // A dead bus is NOT "the drive has no Volume ID" — that told the
-            // consumer to fall through and keep working a transport that is gone.
-            return Err(if transport {
-                FinishErr::Transport
-            } else if vid_mac {
-                FinishErr::VidMac
-            } else {
-                FinishErr::VidUnavailable
-            });
+    let volume_id = read_volume_id(&mut *guard, &mut auth).map_err(|e| {
+        let transport = e.is_scsi_transport_failure();
+        tracing::debug!(
+            target: "freemkv::disc",
+            phase = "handshake_vid_read_failed",
+            cert_index = idx,
+            error_code = e.code(),
+            transport_failure = transport,
+            "auth ok but volume ID read failed"
+        );
+        // A dead bus is NOT "the drive has no Volume ID": the caller must stop using it.
+        if transport {
+            FinishErr::Transport
+        } else if matches!(e, Error::AacsVidMac) {
+            FinishErr::VidMac
+        } else {
+            FinishErr::VidUnavailable
         }
-    };
-    let rdk = if auth.bus_encryption_capable {
-        Some(read_data_keys(scsi, &mut auth))
-    } else {
-        None
-    };
-    let (read_data_key, read_data_key_err) = match rdk {
+    })?;
+    Ok((volume_id, auth.bus_encryption_capable))
+}
+
+/// Finish the handshake after the Volume ID: a Bus Encryption Capable drive is also asked for
+/// the read data key, in a second `login` (see [`read_vid`]; libaacs does the same).
+fn finish_auth(
+    scsi: &mut dyn ScsiTransport,
+    (volume_id, bus_encryption_capable): ([u8; 16], bool),
+    idx: usize,
+    login: impl for<'a> FnOnce(&'a mut (dyn ScsiTransport + 'a)) -> Result<(AacsAuth, AgidGuard<'a>)>,
+) -> std::result::Result<CertHandshake, FinishErr> {
+    let keys = bus_encryption_capable.then(|| {
+        let (mut auth, mut guard) = login(scsi)?;
+        read_data_keys(&mut *guard, &mut auth)
+    });
+    let (read_data_key, read_data_key_err) = match keys {
         // Not Bus Encryption Capable: no read data key to fetch, and not a failure.
         None => (None, None),
         Some(Ok((rdk, _))) => (Some(rdk), None),
@@ -1565,9 +1559,7 @@ fn finish_auth(
                 "auth + VID read OK, but the drive served no read_data_key (bus key); \
                  a bus-encrypted disc stays undecryptable until it does"
             );
-            // A dead bus here is NOT "no data key served" — left unclassified it
-            // returned a successful-looking unlock with read_data_key: None.
-            // Abort like VID (the guard releases the AGID).
+            // A dead bus here is NOT "no data key served": abort like the VID read does.
             if transport {
                 return Err(FinishErr::Transport);
             }
@@ -1579,13 +1571,10 @@ fn finish_auth(
         phase = "handshake_ok",
         cert_index = idx,
         has_volume_id = volume_id != [0u8; 16],
-        bus_encryption_capable = auth.bus_encryption_capable,
+        bus_encryption_capable,
         has_read_data_key = read_data_key.is_some(),
         "AACS bus-auth handshake complete"
     );
-    // Release the AGID on the fully-successful path too: nothing downstream needs
-    // it, and holding it slowly leaks the drive's 4-AGID pool across discs.
-    drop(guard);
     Ok(CertHandshake {
         volume_id,
         read_data_key,
@@ -1635,10 +1624,16 @@ fn attempt_one_cert(
 ) -> CertOutcome {
     let mut v1_drive_dead = false;
     if try_v1 {
-        match aacs1_ake(scsi, &hc.private_key, &hc.certificate, la.0, la.1) {
-            // `finish_auth` drops the guard (releasing the 1.0 AGID) on every
-            // return, so it is free before the P-256 fall-through below.
-            Ok((auth, guard)) => match finish_auth(guard, auth, idx) {
+        let (key, cert) = (&hc.private_key, &hc.certificate);
+        // `read_vid` releases the 1.0 AGID before the P-256 fall-through below.
+        let vid =
+            aacs1_ake(scsi, key, cert, la.0, la.1).map(|(auth, guard)| read_vid(guard, auth, idx));
+        match vid {
+            Ok(vid) => match vid.and_then(|vid| {
+                finish_auth(scsi, vid, idx, |s| {
+                    aacs1_ake(s, key, cert, la.0, la.1).map_err(V1Fail::into_error)
+                })
+            }) {
                 Ok(ch) => return CertOutcome::Ok(ch),
                 Err(FinishErr::Transport) => return CertOutcome::Transport,
                 // Post-auth VID/MAC failure with v2 creds available: fall through to
@@ -1683,8 +1678,14 @@ fn attempt_one_cert(
         // `has_v2` guarantees both are Some; unreachable in practice.
         return CertOutcome::VidUnavailable;
     };
-    match aacs2_authenticate_p256_with_anchor(scsi, k, c, la.2, la.3) {
-        Ok((auth, guard)) => match finish_auth(guard, auth, idx) {
+    let vid = aacs2_authenticate_p256_with_anchor(scsi, k, c, la.2, la.3)
+        .map(|(auth, guard)| read_vid(guard, auth, idx));
+    match vid {
+        Ok(vid) => match vid.and_then(|vid| {
+            finish_auth(scsi, vid, idx, |s| {
+                aacs2_authenticate_p256_with_anchor(s, k, c, la.2, la.3)
+            })
+        }) {
             Ok(ch) => CertOutcome::Ok(ch),
             Err(FinishErr::Transport) => CertOutcome::Transport,
             // A VID failure on the P-256 path is terminal for this cert.
