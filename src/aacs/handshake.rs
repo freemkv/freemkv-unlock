@@ -51,19 +51,19 @@ fn agid_alloc_err(err: Error) -> Error {
         sense: Some(sense),
         ..
     } = &err
+        && *status == crate::scsi::SCSI_STATUS_CHECK_CONDITION
+        && sense.is_incompatible_medium()
     {
-        if *status == crate::scsi::SCSI_STATUS_CHECK_CONDITION && sense.is_incompatible_medium() {
-            tracing::info!(
-                target: "freemkv::disc",
-                phase = "aacs_incompatible_medium",
-                error_code = Error::AacsDriveIncompatible.code(),
-                sense_key = sense.sense_key,
-                asc = sense.asc,
-                ascq = sense.ascq,
-                "the drive refused the AACS login: this medium's format is incompatible with the drive"
-            );
-            return Error::AacsDriveIncompatible;
-        }
+        tracing::info!(
+            target: "freemkv::disc",
+            phase = "aacs_incompatible_medium",
+            error_code = Error::AacsDriveIncompatible.code(),
+            sense_key = sense.sense_key,
+            asc = sense.asc,
+            ascq = sense.ascq,
+            "the drive refused the AACS login: this medium's format is incompatible with the drive"
+        );
+        return Error::AacsDriveIncompatible;
     }
     handshake_err(err, Error::AacsAgidAlloc)
 }
