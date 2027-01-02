@@ -24,10 +24,9 @@ permissions:
   contents: read
 
 # freemkv-unlock is the BASE of the whole ecosystem: libfreemkv path-deps it,
-# bdemu path-deps it with the `emulation` feature, and every other crate pulls
-# it in transitively. It has no freemkv dependencies of its own, so no sibling
+# and every other crate pulls it in transitively. It has no freemkv dependencies of its own, so no sibling
 # checkout is needed here — but it is also the crate whose breakage takes all
-# seven others down with it, which is why it gets the full OS matrix rather
+# the others down with it, which is why it gets the full OS matrix rather
 # than a token Linux run.
 #
 # Cargo.lock is now committed (issue #15), so the resolved dependency graph is
@@ -133,15 +132,14 @@ jobs:
         with:
           shared-key: freemkv-unlock-ci
       - run: cargo test --tests
-      # `emulation` is off by default and is the face bdemu builds against. A
+      # `emulation` is off by default and is built by no other repository. A
       # feature nothing compiles is a feature that breaks at release time.
       - run: cargo test --tests --features emulation
       # `--tests` skips doctests; compile/run them so doc examples can't rot.
       - run: cargo test --doc --all-features
 
-  # This crate's breakage takes every dependent down, so build the two direct
-  # consumers against THIS commit: both dep freemkv-unlock by version, so each
-  # gets a path patch (bdemu also patches libfreemkv to the sibling).
+  # This crate's breakage takes every dependent down, so build its one
+  # direct consumer against THIS commit, which it gets by a path patch.
   consumers:
     if: "${{ github.event.pull_request.draft != true && !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',consumers,') && '["self-hosted","linux-arm","dispatch:ram=8G","dispatch:cpu=4"]' || '"ubuntu-latest"') }}
@@ -151,13 +149,9 @@ jobs:
           path: freemkv-unlock
       - uses: freemkv/.github/.github/actions/checkout-siblings@v1
         with:
-          checkout: libfreemkv bdemu
-          patch: libfreemkv freemkv-unlock
-          self: bdemu
-      - name: Point libfreemkv at THIS commit
-        run: |
-          mkdir -p libfreemkv/.cargo
-          printf '[patch.crates-io]\nfreemkv-unlock = { path = "../freemkv-unlock" }\n' > libfreemkv/.cargo/config.toml
+          checkout: libfreemkv
+          patch: freemkv-unlock
+          self: libfreemkv
       # Dependents track current Rust, not this crate's MSRV.
       - uses: ./freemkv-unlock/.github/actions/c-compiler
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
@@ -167,13 +161,9 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            libfreemkv
-            bdemu
+          workspaces: libfreemkv
       - run: cargo +stable build --all-targets
         working-directory: libfreemkv
-      - run: cargo +stable build --all-targets
-        working-directory: bdemu
 
   # Coverage fails on a failing test, and codecov.yml holds project and patch
   # coverage to 90% (not informational), so the Codecov status can go red. Only the
