@@ -188,8 +188,8 @@ impl super::Backend for Backend {
     fn tune(&self, scsi: &mut dyn ScsiTransport) -> Result<(), UnlockError> {
         speed::configure(scsi)
     }
-    fn capabilities(&self) -> crate::protocol::Capabilities {
-        crate::protocol::Capabilities::PIONEER_RUNTIME
+    fn implementation(&self) -> crate::protocol::Implementation {
+        crate::protocol::Implementation::PioneerRuntime
     }
     fn verify(&self, scsi: &mut dyn ScsiTransport) -> Result<(), UnlockError> {
         let p = self.prepared.as_ref().ok_or(UnlockError::NotApplicable)?;
