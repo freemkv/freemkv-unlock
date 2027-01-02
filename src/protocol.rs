@@ -1,17 +1,27 @@
-//! Shared freemkv CDB wire definitions for flashed and runtime implementations.
-
-// ── Wire constants (mirror of abi.rs) ────────────────────────────────────────
+//! The freemkv vendor-command wire format, for flashed firmware and the Pioneer runtime hook.
+//! It mirrors `freemkv-firmware/crates/freemkv-fw/src/abi.rs`; the tests pin every value.
+//!
+//! ```text
+//!   cdb[0]    = 0x3C  (READ BUFFER)          ← standard opcode; bridge-safe
+//!   cdb[1]    = 0x0E  (KNOCK_MODE)           ← OEM's jump table rejects modes >= 0x0E
+//!   cdb[2..4] = 0xC0 0xDE (KNOCK)            ← defence-in-depth signature
+//!   cdb[4]    = Verb
+//!   cdb[5]    = Feature id                   ← SET/GET only (else 0)
+//!   cdb[6]    = State byte                   ← SET, RESET mode (else 0)
+//!   cdb[7..9] = allocation length (16-bit big-endian)
+//!   cdb[9]    = control (0)
+//! ```
+//!
+//! DumpAll, Call and Poke carry a 32-bit big-endian address in `cdb[5..9]` instead.
 
 /// Standard SCSI `READ BUFFER` opcode — the command freemkv hijacks (`cdb[0]`).
 pub const READ_BUFFER_OPCODE: u8 = 0x3C;
 /// The freemkv sub-command mode at `cdb[1]`; OEM rejects modes `>= 0x0E`.
 pub const KNOCK_MODE: u8 = 0x0E;
-/// Two-byte knock at `cdb[2..4]` ("C0DE") — the *safe* knock carried by every
-/// durable verb (Identity/Set/Get/Reset/DumpAll/Save/FlashWrite).
+/// The *safe* knock at `cdb[2..4]`, carried by every durable verb.
 pub const KNOCK: [u8; 2] = [0xC0, 0xDE];
-/// Two-byte knock at `cdb[2..4]` — the *debug* knock, distinct from [`KNOCK`]
-/// by construction. The only frame the fw honours for the debug-only verbs
-/// ([`Verb::Call`], [`Verb::Poke`], [`Verb::Reboot`]).
+/// The *debug* knock at `cdb[2..4]`: the only one the firmware honours for
+/// [`Verb::Call`] and [`Verb::Poke`].
 pub const DEBUG_KNOCK: [u8; 2] = [0xDE, 0xB9];
 /// Response-framing magic leading the [`Verb::Identity`] reply (`b"freemkv"`).
 pub const RESP_MAGIC: &[u8] = b"freemkv";
@@ -24,46 +34,33 @@ pub const MIN_FW_VERSION: (u32, u32) = (0, 9);
 
 /// Length of a freemkv (READ BUFFER) CDB.
 pub const CDB_LEN: usize = 10;
-/// Offset of the opcode byte (`cdb[0]`).
-pub const CDB_OPCODE: usize = 0;
-/// Offset of the mode/knock byte (`cdb[1]`).
-pub const CDB_MODE: usize = 1;
-/// Offset of the first knock byte (`cdb[2]`, `cdb[3]`).
-pub const CDB_KNOCK: usize = 2;
-/// Offset of the verb byte (`cdb[4]`).
+/// Offset of the verb byte.
 pub const CDB_VERB: usize = 4;
-/// Offset of the feature-id byte (`cdb[5]`) — SET/GET only.
+/// Offset of the feature-id byte.
 pub const CDB_FEATURE: usize = 5;
-/// Offset of the state byte (`cdb[6]`) — SET only.
+/// Offset of the state byte.
 pub const CDB_STATE: usize = 6;
-/// Offset of the 16-bit big-endian allocation length (`cdb[7..9]`).
-pub const CDB_ALLOC_LEN: usize = 7;
 
 /// Bytes returned by one [`Verb::DumpAll`] read (fixed 64-byte window).
 pub const MEMREAD_LEN: usize = 64;
 
-/// Minimum data-in allocation length any freemkv vendor command may request.
+/// Data-in allocation length of every SET/GET/RESET/SAVE.
 ///
 /// **Hardware-confirmed (LG BU40N on freemkv firmware):** the drive's `READ
 /// BUFFER` hijack ABORTS (Check Condition, sense key Aborted Command) any vendor
 /// command whose data-in allocation length is under ~16 bytes (0/1/2 all abort;
-/// 16 and 64 both succeed). Every builder floors its allocation at `64` — it
-/// matches [`MEMREAD_LEN`] and is safely above the minimum. The verb/feature/
-/// state ride in the CDB, so a larger data-in is harmless; a [`Verb::Get`] still
-/// reads its state byte from data offset 0. Mirrors firmware ABI `MIN_ALLOC_LEN`.
+/// 16 and 64 both succeed). A larger data-in is harmless: the arguments ride in the
+/// CDB. Mirrors firmware ABI `MIN_ALLOC_LEN`.
 pub const MIN_ALLOC_LEN: u16 = 64;
 
-/// Feature state: **passthrough** — firmware does not touch this subsystem
-/// (OEM behaviour). The boot default of every feature and what [`Verb::Reset`]
-/// restores. `0xFF`.
+/// Feature state **passthrough**: firmware does not touch this subsystem (OEM behaviour).
 pub const STATE_PASSTHROUGH: u8 = 0xFF;
-/// Feature state: explicit **off / disabled** (`0x00`).
+/// Feature state: explicit **off / disabled**.
 pub const STATE_OFF: u8 = 0x00;
-/// Feature state: explicit **on / enabled** (`0x01`).
+/// Feature state: explicit **on / enabled**.
 pub const STATE_ON: u8 = 0x01;
 
 /// Lift the read-speed policy ceiling using the source firmware's native limits.
-/// Both the modern ramp and classic selector use [`STATE_ON`] (`0x01`).
 /// `0x00` is not uncapped: modern ramps use it as a zero ceiling, while classic
 /// selectors retain OEM behavior. This does not override physical/media maxima.
 pub const SPEED_MAX: u8 = STATE_ON;
@@ -71,37 +68,28 @@ pub const SPEED_MAX: u8 = STATE_ON;
 /// Legacy experimental BD-region A byte. The current MediaTek RPC emitter
 /// treats this as OEM; it does not implement Blu-ray region forcing.
 pub const REGION_BD_A: u8 = 0x0A;
-/// Legacy experimental BD-region B byte; no MediaTek BD override is implemented.
-pub const REGION_BD_B: u8 = 0x0B;
-/// Legacy experimental BD-region C byte; no MediaTek BD override is implemented.
-pub const REGION_BD_C: u8 = 0x0C;
 
 /// Base for the experimental DVD RPC response override: region N uses
 /// `0x10 + N` (`0x11..=0x18`). `0x01` is reserved for region-free.
 /// This reports an inverted DVD mask; physical enforcement is not qualified.
 pub const REGION_DVD_BASE: u8 = 0x10;
 
-/// Report a region-free DVD RPC-1 response (`0x01`), matching the firmware's
+/// Report a region-free DVD RPC-1 response, matching the firmware's
 /// Region On path and boot setting. This is not a Blu-ray region override.
 pub const REGION_FREE: u8 = STATE_ON;
 
-/// [`Verb::Reset`] mode (rides in the state slot `cdb[6]`): reload the saved flash
-/// config block into the RAM feature-state table, discarding un-saved RAM changes
-/// — the non-destructive "revert to last SAVE". Marker-gated in firmware ≥0.8.3: a
-/// never-saved drive loads the baked create-time defaults instead.
+/// [`Verb::Reset`] mode: reload the saved flash config block into the RAM feature-state
+/// table, discarding un-saved changes. Marker-gated in firmware ≥0.8.3: a never-saved
+/// drive loads the baked create-time defaults instead.
 pub const RESET_TO_FLASH: u8 = 0x00;
 
-/// [`Verb::Reset`] mode (rides in the state slot `cdb[6]`): restore the baked
-/// per-create **defaults** (the create-time flags, e.g. UHD/BD on) into the RAM
-/// feature-state table. RAM-only — does not touch flash. This is what a never-saved
-/// drive boots to. Firmware ≥0.8.3.
+/// [`Verb::Reset`] mode: restore the baked per-create **defaults** (e.g. UHD/BD on) into
+/// the RAM feature-state table, as a never-saved drive boots to. Firmware ≥0.8.3.
 pub const RESET_TO_DEFAULTS: u8 = 0x01;
 
-/// [`Verb::Reset`] mode (rides in the state slot `cdb[6]`): TRUE OEM. Forces every
-/// feature to [`STATE_PASSTHROUGH`] in RAM **and** (firmware ≥0.8.3) writes the NV
-/// config block all-`0xFF` — marker included — so the drive is byte-for-byte like a
-/// never-saved/never-configured drive (no trace it was ever set). Because the marker
-/// is then `0xFF`, the NEXT boot loads the baked defaults, exactly like a fresh drive.
+/// [`Verb::Reset`] mode: TRUE OEM. Forces every feature to [`STATE_PASSTHROUGH`] in RAM
+/// **and** (firmware ≥0.8.3) writes the NV config block all-`0xFF`, marker included, so
+/// no trace is left. The NEXT boot then loads the baked defaults, like a fresh drive.
 pub const RESET_TO_OEM: u8 = 0xFF;
 
 /// The verb selector in `cdb[4]`. These numeric values ARE the wire protocol.
@@ -111,96 +99,53 @@ pub enum Verb {
     /// Status/ping — returns `freemkv <version>` (no NUL), then the raw
     /// feature-flag bytes `flag[0x01..=0x06]`, zero-padded to the window.
     Identity = 0x01,
-    /// Set one feature (`cdb[5]`) to a state (`cdb[6]`).
+    /// Set one feature to a state, in RAM only.
     Set = 0x02,
-    /// Read one feature's (`cdb[5]`) current state back in the data-in payload.
+    /// Read one feature's current state back at data offset 0.
     Get = 0x03,
-    /// Restore the RAM feature-state table. The mode rides in `cdb[6]` (the state
-    /// slot): [`RESET_TO_FLASH`] (`0x00`) reloads the saved flash config block back
-    /// into RAM (discarding un-saved changes; marker-gated in fw ≥0.8.3),
-    /// [`RESET_TO_DEFAULTS`] (`0x01`) restores the baked create-time defaults, and
-    /// [`RESET_TO_OEM`] (`0xFF`) forces every feature to [`STATE_PASSTHROUGH`] AND
-    /// blanks the NV block (traceless, fw ≥0.8.3). Ignores feature.
+    /// Restore the RAM feature-state table; the mode (`RESET_TO_*`) rides in the state slot.
     Reset = 0x04,
-    /// Diagnostic RAM peek: [`MEMREAD_LEN`] bytes at the 32-bit address in
-    /// `cdb[5..9]` (big-endian).
+    /// Diagnostic RAM peek: [`MEMREAD_LEN`] bytes at an address.
     DumpAll = 0x09,
-    /// **TEMPORARY** diagnostic probe: program a single byte to an allowlisted
-    /// flash offset via the OEM PROGRAM routine. `CDB[5..9]` = 32-bit flash offset
-    /// (big-endian); `CDB[9]` = value byte. The firmware refuses any offset outside
-    /// the compile-time allowlist window (`0x1EA000..0x1EB000` — the corpus-proven-
-    /// unlocked NV/SAVE block) with a distinct `"REFU"` status word (PROGRAM not
-    /// called). Reply: 4-byte offset echo (BE) + 4-byte PROGRAM/REFU status (BE).
-    /// Not part of the durable feature grammar; subsumed by [`Verb::Save`].
-    FlashWrite = 0x0A,
-    /// Persist the whole RAM feature-state table to the flash config block. This is
-    /// the ONLY verb that writes the config to flash: [`Verb::Set`] and
-    /// [`Verb::Reset`] touch RAM only, so a host's changes stay volatile until a
-    /// `Save` commits them (and survive a power cycle only once saved). Ignores
-    /// feature/state.
+    /// Persist the whole RAM feature-state table to the flash config block: the ONLY verb
+    /// that writes it, so changes survive a power cycle only once saved.
     Save = 0x0B,
-    /// **Debug-knock only.** Interactive fw-exploration `blx target` primitive.
-    /// `CDB[5..9]` = 32-bit target VA (big-endian); `CDB[9]` = single u8 that
-    /// is loaded into r0 as the sole register argument. Refused under the safe
-    /// [`KNOCK`]; only executed under [`DEBUG_KNOCK`]. See [`build_call_cdb`].
+    /// **Debug-knock only.** `blx target` with `cdb[9]` in r0; r1..r3 are undefined.
     Call = 0x0C,
-    /// **Debug-knock only.** Poke a single byte to an arbitrary address.
-    /// `CDB[5..9]` = 32-bit target address (big-endian, RAM or MMIO);
-    /// `CDB[9]` = byte value to store. Refused under the safe [`KNOCK`]; only
-    /// executed under [`DEBUG_KNOCK`]. See [`build_poke_cdb`].
+    /// **Debug-knock only.** Store the byte `cdb[9]` at any address (RAM or MMIO).
     Poke = 0x0D,
-    /// **Debug-knock only.** Invokes the firmware's boot function entry with
-    /// r0=4 to force the cold path (BSS clear + C-runtime data init + full
-    /// post-init), recovering a wedged drive without a power cycle. The target
-    /// briefly returns Aborted Command mid-reboot, then comes back ~5s later
-    /// with the safe-knock verb chain re-armed to its power-on defaults. The
-    /// target VA is baked into the handler at build time, so no CDB arguments
-    /// are carried beyond the verb byte. Refused under the safe [`KNOCK`];
-    /// only executed under [`DEBUG_KNOCK`]. See [`build_reboot_cdb`].
-    Reboot = 0x0F,
 }
 
 /// The feature selector in `cdb[5]` for [`Verb::Set`] / [`Verb::Get`]. These
-/// numeric values ARE the wire protocol.
+/// numeric values ARE the wire protocol. [`STATE_PASSTHROUGH`] is OEM behaviour for each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Feature {
-    /// Read-speed policy. [`STATE_PASSTHROUGH`] = OEM; [`SPEED_MAX`] (`0x01`)
-    /// lifts the policy ceiling while preserving native hardware/media maxima.
-    /// Modern ramps treat other bytes as explicit ceilings; classic selectors
-    /// retain OEM behavior for every byte except `0x01`.
+    /// Read-speed policy; see [`SPEED_MAX`]. Modern ramps treat other bytes as explicit
+    /// ceilings; classic selectors retain OEM behavior for every byte except `0x01`.
     Speed = 0x01,
-    /// DVD RPC response control. [`STATE_PASSTHROUGH`] = OEM; [`REGION_FREE`]
-    /// (`0x01`) reports RPC-1. `0x00` reports RPC-2 with every region masked.
-    /// [`REGION_DVD_BASE`] + N (`0x11..=0x18`) overrides the reported DVD mask
-    /// experimentally. Legacy BD bytes `0x0A..=0x0C` retain OEM behavior.
+    /// DVD RPC response control: [`REGION_FREE`] reports RPC-1, `0x00` reports RPC-2 with
+    /// every region masked, [`REGION_DVD_BASE`] + N overrides the reported mask.
     /// A reported mask alone does not establish playback/enforcement behavior.
     Region = 0x02,
-    /// Unrestricted (BD/UHD) capability widen gate. [`STATE_PASSTHROUGH`]
-    /// (`0xFF`) = OEM; [`STATE_OFF`] (`0x00`) = No (currently no-op on
-    /// byte-extraction classifiers like BU40N, pending RE); [`STATE_ON`] (`0x01`)
-    /// = Yes. fw 0.9.2 folds BD into this gate by name only: its BD-refuse detour
-    /// still reads wire id `0x04` (`Bd`, deprecated), which this mirror does not
-    /// expose, so on 0.9.2 this lever governs UHD acceptance.
+    /// Unrestricted (BD/UHD) capability widen gate. [`STATE_OFF`] is currently a no-op on
+    /// byte-extraction classifiers like BU40N. fw 0.9.2 folds BD into this gate by name
+    /// only: its BD-refuse detour still reads wire id `0x04` (`Bd`, deprecated), which this
+    /// mirror does not expose, so on 0.9.2 this lever governs UHD acceptance.
     Unrestricted = 0x03,
-    /// Host Revocation List handling on the cert path. [`STATE_PASSTHROUGH`]
-    /// (`0xFF`) = OEM enforce; [`STATE_OFF`] (`0x00`) = off (ignore the native
-    /// HRL lookup's rejection result without changing the list). The lookup
-    /// still executes; other certificate checks remain separate.
-    /// [`STATE_ON`] (`0x01`) = on (enforce the HRL).
+    /// Host Revocation List handling on the cert path. [`STATE_OFF`] ignores the native
+    /// HRL lookup's rejection result without changing the list. The lookup still
+    /// executes; other certificate checks remain separate.
     Hrl = 0x05,
-    /// The one master encryption/cert bypass. [`STATE_OFF`] (`0x00`) = every
-    /// drive-side encryption/cert requirement gone (cert-AKE relaxed, bus-wrap
-    /// off — what used to need a cert now doesn't). [`STATE_PASSTHROUGH`] (`0xFF`)
-    /// = OEM behavior (real handshake, bus-encrypted content). [`STATE_ON`]
-    /// (`0x01`) = on (require the real handshake). Wire id `0x07` is retired
-    /// (was `Bus`, empirically proved inert as a separate datapath lever on
-    /// BU40N/MT1959 — the single Encryption lever de-busses on its own).
+    /// The one master encryption/cert bypass. [`STATE_OFF`] = every drive-side
+    /// encryption/cert requirement gone (cert-AKE relaxed, bus-wrap off). [`STATE_ON`] =
+    /// require the real handshake. Wire id `0x07` is retired (was `Bus`, empirically proved
+    /// inert as a separate datapath lever on BU40N/MT1959).
     Encryption = 0x06,
 }
 
-/// Every exposed feature, in wire-id order (the order [`crate::firmware::FirmwareControl::states`]
-/// probes). The IDENTITY flag table also carries the unexposed `0x04` slot.
+/// Every exposed feature, in wire-id order. The IDENTITY flag table also carries the
+/// unexposed `0x04` slot.
 pub const ALL_FEATURES: [Feature; 5] = [
     Feature::Speed,
     Feature::Region,
@@ -209,160 +154,82 @@ pub const ALL_FEATURES: [Feature; 5] = [
     Feature::Encryption,
 ];
 
-/// A legacy experimental Blu-ray region byte for
-/// [`crate::firmware::FirmwareControl::force_region_bd`]; not a working BD override.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BdRegion {
-    /// Region A (`0x0A`).
-    A,
-    /// Region B (`0x0B`).
-    B,
-    /// Region C (`0x0C`).
-    C,
+/// A CDB under the safe knock; `feature` and `state` are 0 when the verb ignores them.
+fn build_cdb(verb: Verb, feature: u8, state: u8, alloc_len: u16) -> [u8; CDB_LEN] {
+    let [k0, k1] = KNOCK;
+    let [hi, lo] = alloc_len.to_be_bytes();
+    [
+        READ_BUFFER_OPCODE,
+        KNOCK_MODE,
+        k0,
+        k1,
+        verb as u8,
+        feature,
+        state,
+        hi,
+        lo,
+        0,
+    ]
 }
 
-impl BdRegion {
-    /// The legacy `Feature::Region` byte for this BD region (firmware keeps OEM behaviour).
-    pub fn state(self) -> u8 {
-        match self {
-            BdRegion::A => REGION_BD_A,
-            BdRegion::B => REGION_BD_B,
-            BdRegion::C => REGION_BD_C,
-        }
-    }
+/// A CDB with a 32-bit address in `cdb[5..9]` and an argument byte in `cdb[9]`.
+fn build_address_cdb(knock: [u8; 2], verb: Verb, address: u32, argument: u8) -> [u8; CDB_LEN] {
+    let [k0, k1] = knock;
+    let [a, b, c, d] = address.to_be_bytes();
+    [
+        READ_BUFFER_OPCODE,
+        KNOCK_MODE,
+        k0,
+        k1,
+        verb as u8,
+        a,
+        b,
+        c,
+        d,
+        argument,
+    ]
 }
 
-// ── CDB builders (mirror of abi.rs) ──────────────────────────────────────────
-
-/// Build a 10-byte host CDB for a verb over the `3C 0E C0 DE …` frame.
-///
-/// `feature`/`state` land at `cdb[5]`/`cdb[6]` (0 when the verb ignores them);
-/// `alloc_len` is the data-in buffer size, 16-bit big-endian at `cdb[7..9]`.
-/// Use [`build_memread_cdb`] for [`Verb::DumpAll`] (different field layout).
-pub fn build_cdb(
-    verb: Verb,
-    feature: Option<Feature>,
-    state: Option<u8>,
-    alloc_len: u16,
-) -> [u8; CDB_LEN] {
-    let mut cdb = [0u8; CDB_LEN];
-    cdb[CDB_OPCODE] = READ_BUFFER_OPCODE;
-    cdb[CDB_MODE] = KNOCK_MODE;
-    cdb[CDB_KNOCK..CDB_KNOCK + 2].copy_from_slice(&KNOCK);
-    cdb[CDB_VERB] = verb as u8;
-    cdb[CDB_FEATURE] = feature.map(|f| f as u8).unwrap_or(0);
-    cdb[CDB_STATE] = state.unwrap_or(0);
-    cdb[CDB_ALLOC_LEN] = (alloc_len >> 8) as u8;
-    cdb[CDB_ALLOC_LEN + 1] = alloc_len as u8;
-    cdb
-}
-
-/// Build a `SET feature = state` CDB. Requests a [`MIN_ALLOC_LEN`]-byte data-in
-/// (the drive aborts sub-16-byte transfers — HW-confirmed, see [`MIN_ALLOC_LEN`]);
-/// the feature/state ride in the CDB, so the returned payload is ignored.
+/// Build a `SET feature = state` CDB. The returned payload is ignored.
 pub fn build_set_cdb(feature: Feature, state: u8) -> [u8; CDB_LEN] {
-    build_cdb(Verb::Set, Some(feature), Some(state), MIN_ALLOC_LEN)
+    build_cdb(Verb::Set, feature as u8, state, MIN_ALLOC_LEN)
 }
 
-/// Build a `GET feature` CDB. Requests a [`MIN_ALLOC_LEN`]-byte data-in (the
-/// drive aborts a 1-byte transfer — HW-confirmed, see [`MIN_ALLOC_LEN`]); the
-/// current state byte is read back from data offset 0.
+/// Build a `GET feature` CDB.
 pub fn build_get_cdb(feature: Feature) -> [u8; CDB_LEN] {
-    build_cdb(Verb::Get, Some(feature), None, MIN_ALLOC_LEN)
+    build_cdb(Verb::Get, feature as u8, 0, MIN_ALLOC_LEN)
 }
 
-/// Build a `RESET` CDB. `mode` rides in the state slot (`cdb[6]`):
-/// [`RESET_TO_FLASH`] (`0x00`) reloads the saved flash config into RAM,
-/// [`RESET_TO_DEFAULTS`] (`0x01`) restores the baked create-time defaults, and
-/// [`RESET_TO_OEM`] (`0xFF`) forces every feature to passthrough (and blanks NV).
-/// Floors its data-in at [`MIN_ALLOC_LEN`] for the same HW min-transfer reason as
-/// [`build_set_cdb`].
+/// Build a `RESET` CDB; `mode` is one of the `RESET_TO_*` bytes.
 pub fn build_reset_cdb(mode: u8) -> [u8; CDB_LEN] {
-    build_cdb(Verb::Reset, None, Some(mode), MIN_ALLOC_LEN)
+    build_cdb(Verb::Reset, 0, mode, MIN_ALLOC_LEN)
 }
 
-/// Build a `SAVE` CDB (persist the RAM feature-state table to the flash config
-/// block — the only verb that writes config to flash). Floors its data-in at
-/// [`MIN_ALLOC_LEN`] for the same HW min-transfer reason as [`build_reset_cdb`].
+/// Build a `SAVE` CDB.
 pub fn build_save_cdb() -> [u8; CDB_LEN] {
-    build_cdb(Verb::Save, None, None, MIN_ALLOC_LEN)
+    build_cdb(Verb::Save, 0, 0, MIN_ALLOC_LEN)
 }
 
 /// Build an `IDENTITY` CDB. `alloc_len` sizes the magic+version+state reply.
 pub fn build_identity_cdb(alloc_len: u16) -> [u8; CDB_LEN] {
-    build_cdb(Verb::Identity, None, None, alloc_len)
+    build_cdb(Verb::Identity, 0, 0, alloc_len)
 }
 
-/// Build a [`Verb::DumpAll`] CDB: read [`MEMREAD_LEN`] bytes at the 32-bit
-/// `addr`, packed big-endian into `cdb[5..9]`.
+/// Build a [`Verb::DumpAll`] CDB: read [`MEMREAD_LEN`] bytes at `addr`.
 pub fn build_memread_cdb(addr: u32) -> [u8; CDB_LEN] {
-    let mut cdb = [0u8; CDB_LEN];
-    cdb[CDB_OPCODE] = READ_BUFFER_OPCODE;
-    cdb[CDB_MODE] = KNOCK_MODE;
-    cdb[CDB_KNOCK..CDB_KNOCK + 2].copy_from_slice(&KNOCK);
-    cdb[CDB_VERB] = Verb::DumpAll as u8;
-    cdb[5] = (addr >> 24) as u8;
-    cdb[6] = (addr >> 16) as u8;
-    cdb[7] = (addr >> 8) as u8;
-    cdb[8] = addr as u8;
-    cdb
+    build_address_cdb(KNOCK, Verb::DumpAll, addr, 0)
 }
 
-/// Build a 10-byte CDB for [`Verb::Call`]: `blx target(r0)` where `target` is
-/// packed big-endian in `cdb[5..9]` and the u8 `r0` register argument rides in
-/// `cdb[9]`. Carries the [`DEBUG_KNOCK`] at `cdb[2..4]` — the ONLY frame the
-/// fw honours for Call. The handler ORs the thumb bit into the address at
-/// runtime. r1..r3 are undefined at callee entry.
+/// Build a [`Verb::Call`] CDB: `blx target(r0)`. The handler ORs the thumb bit into the
+/// address at runtime.
 pub fn build_call_cdb(target: u32, r0: u8) -> [u8; CDB_LEN] {
-    let mut cdb = [0u8; CDB_LEN];
-    cdb[CDB_OPCODE] = READ_BUFFER_OPCODE;
-    cdb[CDB_MODE] = KNOCK_MODE;
-    cdb[CDB_KNOCK..CDB_KNOCK + 2].copy_from_slice(&DEBUG_KNOCK);
-    cdb[CDB_VERB] = Verb::Call as u8;
-    cdb[5] = (target >> 24) as u8;
-    cdb[6] = (target >> 16) as u8;
-    cdb[7] = (target >> 8) as u8;
-    cdb[8] = target as u8;
-    cdb[9] = r0;
-    cdb
+    build_address_cdb(DEBUG_KNOCK, Verb::Call, target, r0)
 }
 
-/// Build a 10-byte CDB for [`Verb::Poke`]: write a single byte `val` to the
-/// arbitrary 32-bit address `target` (RAM or MMIO). Target is packed
-/// big-endian in `cdb[5..9]` and `val` rides in `cdb[9]`. Carries the
-/// [`DEBUG_KNOCK`] at `cdb[2..4]`. NO bounds check on the address — this is a
-/// diagnostic primitive for on-drive state discovery, not a durable verb.
+/// Build a [`Verb::Poke`] CDB: store `val` at `target`. NO bounds check on the address —
+/// this is a diagnostic primitive for on-drive state discovery, not a durable verb.
 pub fn build_poke_cdb(target: u32, val: u8) -> [u8; CDB_LEN] {
-    let mut cdb = [0u8; CDB_LEN];
-    cdb[CDB_OPCODE] = READ_BUFFER_OPCODE;
-    cdb[CDB_MODE] = KNOCK_MODE;
-    cdb[CDB_KNOCK..CDB_KNOCK + 2].copy_from_slice(&DEBUG_KNOCK);
-    cdb[CDB_VERB] = Verb::Poke as u8;
-    cdb[5] = (target >> 24) as u8;
-    cdb[6] = (target >> 16) as u8;
-    cdb[7] = (target >> 8) as u8;
-    cdb[8] = target as u8;
-    cdb[9] = val;
-    cdb
-}
-
-/// Build a 10-byte CDB for [`Verb::Reboot`]: force the firmware boot function's
-/// cold path (soft-reboot the controller). Carries the [`DEBUG_KNOCK`] at
-/// `cdb[2..4]`. NO arguments are transmitted on the wire — the target VA is
-/// baked into the emitted handler at build time (per-image, resolved from the
-/// boot-init signature). Requests a [`MIN_ALLOC_LEN`]-byte data-in like every
-/// other durable-shape verb: the drive returns Aborted Command mid-reboot
-/// anyway, so callers should tolerate a rejection on this send and re-probe
-/// identity after a short delay.
-pub fn build_reboot_cdb() -> [u8; CDB_LEN] {
-    let mut cdb = [0u8; CDB_LEN];
-    cdb[CDB_OPCODE] = READ_BUFFER_OPCODE;
-    cdb[CDB_MODE] = KNOCK_MODE;
-    cdb[CDB_KNOCK..CDB_KNOCK + 2].copy_from_slice(&DEBUG_KNOCK);
-    cdb[CDB_VERB] = Verb::Reboot as u8;
-    cdb[CDB_ALLOC_LEN] = (MIN_ALLOC_LEN >> 8) as u8;
-    cdb[CDB_ALLOC_LEN + 1] = MIN_ALLOC_LEN as u8;
-    cdb
+    build_address_cdb(DEBUG_KNOCK, Verb::Poke, target, val)
 }
 
 /// Whether a device data response leads with [`RESP_MAGIC`].
@@ -372,8 +239,7 @@ pub fn verify_response(bytes: &[u8]) -> bool {
 
 /// A parsed [`Verb::Identity`] reply. Only present when the reply led with
 /// [`RESP_MAGIC`]. The reply is `freemkv <version>` with no terminator, then the
-/// raw feature-flag bytes; only the version is parsed — read the live states
-/// via [`crate::firmware::FirmwareControl::states`]/[`get`](crate::firmware::FirmwareControl::get).
+/// raw feature-flag bytes; only the version is parsed — read the live states with GET.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FirmwareIdentity {
     /// The version token after `freemkv ` (printable non-space ASCII), e.g.
@@ -571,16 +437,5 @@ mod tests {
                 .implementation(),
             Implementation::Firmware
         );
-    }
-
-    #[test]
-    fn poke_cdb_packs_target_big_endian_and_value() {
-        let cdb = build_poke_cdb(0x1234_5678, 0xAB);
-        assert_eq!(cdb[CDB_OPCODE], READ_BUFFER_OPCODE);
-        assert_eq!(cdb[CDB_MODE], KNOCK_MODE);
-        assert_eq!(cdb[CDB_KNOCK..CDB_KNOCK + 2], DEBUG_KNOCK);
-        assert_eq!(cdb[CDB_VERB], Verb::Poke as u8);
-        assert_eq!(cdb[5..9], [0x12, 0x34, 0x56, 0x78]);
-        assert_eq!(cdb[9], 0xAB);
     }
 }

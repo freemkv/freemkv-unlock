@@ -11,9 +11,7 @@
 
 pub mod scsi;
 
-// `firmware` is the ergonomic, typed mirror of the freemkv vendor-command ABI
-// (`freemkv-fw/src/abi.rs`) + the `FirmwareControl` driver. Public so host
-// tooling (freemkv-drivetest) can arm/inspect a freemkv drive directly.
+// A typed driver for the freemkv vendor commands, for tools that talk to such a drive directly.
 pub mod firmware;
 pub mod protocol;
 
@@ -53,11 +51,6 @@ pub use aacs::aacs1_keypair_matches;
 // Every check the login makes on a v1 host certificate, for a test of a live key service.
 pub use aacs::aacs1_host_cert_fault;
 pub use css::DvdUnlocker;
-// The ergonomic firmware-control surface (typed grammar + recipes).
-pub use firmware::{
-    ArmRecipe, BdRegion, Feature, FeatureStates, FirmwareControl, FirmwareError, FirmwareIdentity,
-    Verb,
-};
 pub use freemkv::FreemkvUnlocker;
 pub use ld::LdUnlocker;
 
