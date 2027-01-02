@@ -40,17 +40,6 @@ fn sense_parses_at_the_fixed_format_offsets() {
     assert!(!ScsiSense::from_buf(&buf).is_illegal_request());
 }
 
-/// SET CD SPEED encodes the read speed big-endian at bytes 2-3 and leaves
-/// the write speed at 0xFFFF.
-#[test]
-fn set_cd_speed_encodes_the_read_speed_big_endian() {
-    let cdb = build_set_cd_speed(0x1234);
-    assert_eq!(cdb[0], SCSI_SET_CD_SPEED);
-    assert_eq!([cdb[2], cdb[3]], [0x12, 0x34]);
-    assert_eq!([cdb[4], cdb[5]], [0xFF, 0xFF]);
-    assert_eq!(build_set_cd_speed(0xFFFF)[2..4], [0xFF, 0xFF]);
-}
-
 // The fixture must honour the contract it tests: a drive sense is `Ok`
 // with non-zero status, a bus fault is `Err`. If this drifts, every
 // transport-contract test built on it silently stops testing anything.

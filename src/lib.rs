@@ -20,15 +20,12 @@ pub mod protocol;
 mod aacs;
 mod css;
 // Shared best-effort AACS Volume ID read, used by every route that opens the
-// drive to raw reads (freemkv / MT1959 / Renesas). See `vid`.
+// drive to raw reads (freemkv firmware / Renesas). See `vid`.
 mod vid;
 // The bare best-effort AACS Volume ID read (`0xAD` fmt `0x80`) — public so a
 // harness armed `Encryption=off` can read the VID with NO cert AKE and prove no
 // SEND KEY crossed the bus.
 pub use vid::read_aacs_vid;
-// `ld` is public only for its drive-profile catalog + (under `emulation`) the handshake wire
-// format bdemu needs; the unlocker impl stays `pub(crate)`.
-pub mod ld;
 // `renesas` is public for its `is_renesas` drive-probe (dead bus vs. "not a Renesas drive");
 // its backend is owned by the common freemkv unlocker.
 pub use freemkv::renesas;
@@ -59,7 +56,6 @@ pub use firmware::{
     Verb,
 };
 pub use freemkv::FreemkvUnlocker;
-pub use ld::LdUnlocker;
 
 /// Drive identity an unlocker matches against — four raw INQUIRY-derived fields,
 /// filled by the consumer (this crate parses no INQUIRY itself).
@@ -158,7 +154,7 @@ impl std::fmt::Debug for Unlocked {
 /// the next unlocker".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnlockError {
-    /// This unlocker does not apply (wrong disc kind / no profile / no certs).
+    /// This unlocker does not apply (not its drive / wrong disc kind / no certs).
     NotApplicable,
     /// The AACS cert route had no usable host certificate.
     NoUsableHostCert,
@@ -179,8 +175,8 @@ pub enum UnlockError {
 /// NOTE: drive tuning (e.g. SET CD SPEED to lift riplock) is deliberately NOT
 /// here — that is the consumer's concern, not bus removal.
 pub trait Unlocker: Send + Sync {
-    /// Short, stable identifier for this unlocker (e.g. "freemkv", "LD",
-    /// "AACS", "DVD"). The ONE place a name lives — apps render the
+    /// Short, stable identifier for this unlocker (e.g. "freemkv", "AACS",
+    /// "DVD"). The ONE place a name lives — apps render the
     /// unlocker report from `name()`, never hardcoding names, so adding/removing
     /// an unlocker updates every report with no app change.
     fn name(&self) -> &'static str;
@@ -219,18 +215,6 @@ pub(crate) fn fallthrough(
         Err(UnlockError::Transport) => Err(UnlockError::Transport),
         Err(_) => Ok(None),
     }
-}
-
-/// Name of the first firmware unlocker (freemkv, then LD) that
-/// [claims](Unlocker::claims) this drive by identity, or `None`. A pure lookup
-/// — does NOT touch the drive or unlock anything. The disc-kind-keyed
-/// unlockers (AACS / CSS) claim no drive, so they never match here.
-pub fn unlocker_name(drive_id: &DriveId) -> Option<&'static str> {
-    let chain: [&dyn Unlocker; 2] = [&FreemkvUnlocker::new(), &LdUnlocker::new()];
-    chain
-        .into_iter()
-        .find(|u| u.claims(drive_id))
-        .map(|u| u.name())
 }
 
 #[cfg(test)]

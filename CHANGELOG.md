@@ -8,6 +8,15 @@
 - New `AacsUnlocker::unlock_from`: the AACS login takes host certificates from one key source at a time and asks the next only when the drive was not opened. Each source gives one certificate, checked before it is sent (length, type, AACS LA signature, private key) and passed over when it is on the disc's revocation list. A failure says what went wrong (`CertRouteFailure`): no certificate, none valid, refused by the drive, a bad drive certificate, no login, no Volume ID.
 - The log shows the drive's own answer (sense) when it refuses a step of the AACS login.
 
+### Removed
+
+- **LibreDrive is no longer used.** freemkv does not load MakeMKV's microcode into drives any more, and the microcode is no longer in this repository's files. Affected are LG (HL-DT-ST), ASUS and hp Blu-ray drives with a MediaTek chip that run the maker's own firmware: 206 firmware versions from 2012 to 2021 were known.
+  - DVDs still work on these drives.
+  - Blu-rays still work. A disc whose key needs the Volume ID now needs a host certificate from a key source.
+  - A UHD with bus encryption is refused, unless the drive gives its bus key to a host certificate.
+  - Drives with freemkv firmware and Pioneer drives with a Renesas chip are unlocked as before.
+- `LdUnlocker`, the module `ld`, `unlocker_name` and the feature `emulation`.
+
 ### Fixed
 
 - **AACS login: the bus key is read in a login of its own.** A drive ends the login once it has returned the Volume ID (MMC-6), so it refused the bus key we then asked for, and a disc that needs bus encryption could not be read this way.

@@ -82,7 +82,7 @@ impl FreemkvUnlocker {
         }
     }
 
-    /// Install the device-specific MediaTek live loader: `claims_in` asks it
+    /// Install the device-specific MediaTek live loader: `claims` asks it
     /// `is_mediatek` (no probe); it loads only after the common probe fails.
     /// Not wired to a production caller yet.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -244,15 +244,13 @@ impl FreemkvUnlocker {
                     .ok_or(UnlockError::NotApplicable)?;
                 return self.load_mediatek(scsi, loader.as_ref());
             }
-            // A drive the LD unlocker claims by identity is not Renesas: it never gets
-            // the Renesas probe, so a faulted bus there cannot stop LD from running (#75).
-            None if crate::ld::profiles()
-                .is_some_and(|c| crate::ld::LdUnlocker::claims_in(c, drive_id)) =>
-            {
+            // A known MediaTek drive never gets the Renesas probe, so a bus fault on it
+            // cannot end the set-up of a drive that still reads DVD and Blu-ray (#75).
+            None if mediatek::is_known(drive_id) => {
                 tracing::info!(
                     target: "freemkv::disc",
                     phase = "renesas_probe_skipped",
-                    "drive is claimed by the LD unlocker; not sending the Renesas identity probe"
+                    "known MediaTek drive without freemkv firmware; not sending the Renesas identity probe"
                 );
                 return Err(UnlockError::NotApplicable);
             }
@@ -360,31 +358,17 @@ impl FreemkvUnlocker {
     }
 }
 
-impl FreemkvUnlocker {
-    // freemkv owns the Renesas section of `catalog`, plus MediaTek drives its
-    // configured live loader recognises.
-    pub(crate) fn claims_in(
-        &self,
-        catalog: Option<&crate::ld::Profiles>,
-        id: &crate::DriveId,
-    ) -> bool {
-        catalog
-            .and_then(|c| c.get(id))
-            .is_some_and(|m| m.platform == crate::ld::Platform::Renesas)
-            || self
-                .mediatek_loader
-                .as_ref()
-                .is_some_and(|loader| loader.is_mediatek(id))
-    }
-}
-
 impl Unlocker for FreemkvUnlocker {
     fn name(&self) -> &'static str {
         "freemkv"
     }
 
+    /// Only what a configured MediaTek loader recognises: freemkv firmware and Pioneer
+    /// Renesas drives are found by asking the drive, not by identity.
     fn claims(&self, id: &crate::DriveId) -> bool {
-        self.claims_in(crate::ld::profiles(), id)
+        self.mediatek_loader
+            .as_ref()
+            .is_some_and(|loader| loader.is_mediatek(id))
     }
 
     /// Recognise freemkv firmware by its IDENTITY knock, or give a stock Pioneer Renesas

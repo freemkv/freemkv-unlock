@@ -254,31 +254,12 @@ pub(crate) fn is_dead_bus(e: &ScsiError) -> bool {
 pub(crate) const SCSI_STATUS_CHECK_CONDITION: u8 = 0x02;
 
 // Common opcodes used by the unlocker modules.
-pub(crate) const SCSI_SET_CD_SPEED: u8 = 0xBB;
 pub(crate) const SCSI_SEND_KEY: u8 = 0xA3;
 pub(crate) const SCSI_REPORT_KEY: u8 = 0xA4;
 pub(crate) const SCSI_READ_DISC_STRUCTURE: u8 = 0xAD;
 pub(crate) const SCSI_GET_CONFIGURATION: u8 = 0x46;
 /// AACS key class selector used in REPORT/SEND KEY CDBs.
 pub(crate) const AACS_KEY_CLASS: u8 = 0x02;
-
-/// Build a SET CD SPEED (0xBB) CDB requesting `read_speed` (KB/s; 0xFFFF = max).
-pub(crate) fn build_set_cd_speed(read_speed: u16) -> [u8; 12] {
-    [
-        SCSI_SET_CD_SPEED,
-        0x00,
-        (read_speed >> 8) as u8,
-        read_speed as u8,
-        0xFF,
-        0xFF,
-        0x00,
-        0x00,
-        0x00,
-        0x00,
-        0x00,
-        0x00,
-    ]
-}
 
 // ── Test fixture ──────────────────────────────────────────────────────────── Crate-wide mock
 // transport, able to express all three transport outcomes.
