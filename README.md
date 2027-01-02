@@ -1,6 +1,6 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![CI](https://github.com/freemkv/freemkv-unlock/actions/workflows/ci.yml/badge.svg)](https://github.com/freemkv/freemkv-unlock/actions/workflows/ci.yml)
-[![codecov](https://codecov.io/gh/freemkv/freemkv-unlock/branch/dev/graph/badge.svg)](https://codecov.io/gh/freemkv/freemkv-unlock)
+[![codecov](https://codecov.io/gh/freemkv/freemkv-unlock/branch/qa/graph/badge.svg)](https://codecov.io/gh/freemkv/freemkv-unlock)
 
 # freemkv-unlock
 
@@ -47,8 +47,7 @@ touching it, and names the firmware unlocker that claims it. A drive found only 
 probing returns `None`.
 
 The optional `emulation` feature exposes the LibreDrive handshake wire format
-for the [bdemu](https://github.com/freemkv/bdemu) test emulator. Real clients
-should not enable it.
+for a drive emulator. Real clients should not enable it.
 
 Requires Rust 1.88 or later (`rust-version` in `Cargo.toml`). The crate is not
 published on crates.io because it carries drive firmware. Depend on it by git
