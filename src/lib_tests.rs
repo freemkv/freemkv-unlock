@@ -1,11 +1,10 @@
 use super::*;
 
-// The canonical dispatch order the consumer assembles (freemkv → LD → cert → css). It lives in the consumer now (no factory), but the
+// The canonical dispatch order the consumer assembles (freemkv → cert → css). It lives in the consumer now (no factory), but the
 // types are ours, so pin their names here so a rename is caught crate-local.
 fn canonical_unlockers() -> Vec<Box<dyn Unlocker>> {
     vec![
         Box::new(FreemkvUnlocker::new()),
-        Box::new(LdUnlocker::new()),
         Box::new(AacsUnlocker::new(Vec::new())),
         Box::new(DvdUnlocker::new()),
     ]
@@ -14,7 +13,7 @@ fn canonical_unlockers() -> Vec<Box<dyn Unlocker>> {
 #[test]
 fn unlocker_names_are_stable() {
     let names: Vec<&'static str> = canonical_unlockers().iter().map(|u| u.name()).collect();
-    assert_eq!(names, vec!["freemkv", "LD", "AACS", "DVD"]);
+    assert_eq!(names, vec!["freemkv", "AACS", "DVD"]);
 }
 
 /// The uniform contract every unlocker obeys, whatever its mechanism: on a
@@ -38,92 +37,19 @@ fn no_unlocker_claims_a_dead_bus_or_hard_errors() {
     }
 }
 
-/// `unlocker_name` is a PURE lookup — it must answer from the `DriveId`
-/// alone, and only the identity-keyed unlocker can claim a drive this way.
+/// A stock drive is claimed by nobody: only asking the drive tells what opens it.
 #[test]
-fn unlocker_name_is_a_pure_identity_lookup() {
-    assert_eq!(unlocker_name(&DriveId::default()), None);
-}
-
-fn id_of(identity: &ld::Identity) -> DriveId {
-    DriveId {
-        vendor_id: identity.vendor_id.clone(),
-        product_id: identity.product_id.clone(),
-        product_revision: identity.product_revision.clone(),
-        vendor_specific: identity.vendor_specific.clone(),
-        firmware_date: identity.firmware_date.clone(),
-    }
-}
-
-// One MT1959-A and one Renesas drive, distinct identities.
-fn two_platform_catalog() -> ld::Profiles {
-    let entry = |vendor: &str| {
-        serde_json::json!({"identity": {"vendor_id": vendor, "product_id": "BD-RE",
-            "product_revision": "1.00", "vendor_specific": "XX00000",
-            "firmware_date": "200001010000"}, "signature": "aaaaaaaa", "firmware": ""})
-    };
-    serde_json::from_value(serde_json::json!({
-        "mt1959_a": [entry("MTK")], "renesas": [entry("PIONEER")]
-    }))
-    .unwrap()
-}
-
-/// A bundled MT1959 drive is claimed by LD alone, and reported as "LD".
-#[test]
-fn bundled_mt1959_drive_is_claimed_by_ld_only() {
-    let catalog = ld::profiles().expect("bundled catalog parses");
-    for identity in [&catalog.mt1959_a[0].identity, &catalog.mt1959_b[0].identity] {
-        let id = id_of(identity);
-        assert!(LdUnlocker::new().claims(&id));
-        assert!(!FreemkvUnlocker::new().claims(&id));
-        assert_eq!(unlocker_name(&id), Some("LD"));
-    }
-}
-
-/// The Renesas section belongs to freemkv, never LD: the "LD" label for a
-/// Renesas drive was the bug. Each catalogued drive has exactly one claimant.
-#[test]
-fn renesas_profile_is_claimed_by_freemkv_not_ld() {
-    let catalog = two_platform_catalog();
-    let [mtk, renesas] = [&catalog.mt1959_a[0], &catalog.renesas[0]].map(|p| id_of(&p.identity));
-    let fm = FreemkvUnlocker::new();
-    assert!(fm.claims_in(Some(&catalog), &renesas));
-    assert!(!LdUnlocker::claims_in(&catalog, &renesas));
-    assert!(LdUnlocker::claims_in(&catalog, &mtk));
-    assert!(!fm.claims_in(Some(&catalog), &mtk));
-    assert!(!fm.claims_in(Some(&catalog), &DriveId::default()));
-    assert!(!LdUnlocker::claims_in(&catalog, &DriveId::default()));
-}
-
-/// Disc-keyed unlockers claim no drive, whatever its identity.
-#[test]
-fn disc_keyed_unlockers_claim_no_drive() {
-    let catalog = ld::profiles().expect("bundled catalog parses");
-    let id = id_of(&catalog.mt1959_a[0].identity);
-    assert!(!AacsUnlocker::new(Vec::new()).claims(&id));
-    assert!(!DvdUnlocker::new().claims(&id));
-}
-
-/// A configured MediaTek live loader makes freemkv claim the drives it
-/// recognises, even with no catalog.
-#[test]
-fn freemkv_claims_what_its_mediatek_loader_recognises() {
-    struct Loader;
-    impl freemkv::mediatek::LiveLoader for Loader {
-        fn is_mediatek(&self, drive: &DriveId) -> bool {
-            drive.vendor_id == "MTK"
-        }
-        fn load(&self, _: &mut dyn scsi::ScsiTransport) -> Result<(), UnlockError> {
-            Err(UnlockError::NotApplicable)
+fn no_unlocker_claims_a_stock_drive_by_identity() {
+    for vendor in ["", "HL-DT-ST", "PIONEER"] {
+        let id = DriveId {
+            vendor_id: vendor.into(),
+            product_id: "BD-RE".into(),
+            ..DriveId::default()
+        };
+        for u in canonical_unlockers() {
+            assert!(!u.claims(&id), "{} claims {vendor:?}", u.name());
         }
     }
-    let fm = FreemkvUnlocker::new().with_mediatek_loader(Box::new(Loader));
-    let mtk = DriveId {
-        vendor_id: "MTK".into(),
-        ..DriveId::default()
-    };
-    assert!(fm.claims_in(None, &mtk));
-    assert!(!fm.claims_in(None, &DriveId::default()));
 }
 
 // `bus_key`/`vid` are key material; `Debug` must NOT print those bytes.

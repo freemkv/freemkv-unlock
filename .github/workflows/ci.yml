@@ -21,8 +21,8 @@ permissions:
   contents: read
 
 # freemkv-unlock is the BASE of the whole ecosystem: libfreemkv path-deps it,
-# bdemu path-deps it with the `emulation` feature, and every other crate pulls
-# it in transitively. It has no freemkv dependencies of its own, so no sibling
+# bdemu path-deps it, and every other crate pulls it in transitively. It has no
+# freemkv dependencies of its own, so no sibling
 # checkout is needed here — but it is also the crate whose breakage takes all
 # seven others down with it, which is why it gets the full OS matrix rather
 # than a token Linux run.
@@ -130,9 +130,6 @@ jobs:
         with:
           shared-key: freemkv-unlock-ci
       - run: cargo test --tests
-      # `emulation` is off by default and is the face bdemu builds against. A
-      # feature nothing compiles is a feature that breaks at release time.
-      - run: cargo test --tests --features emulation
       # `--tests` skips doctests; compile/run them so doc examples can't rot.
       - run: cargo test --doc --all-features
 
@@ -149,6 +146,7 @@ jobs:
       - uses: freemkv/.github/.github/actions/checkout-siblings@v1
         with:
           checkout: libfreemkv bdemu
+          ref: remove/libredrive
           patch: libfreemkv freemkv-unlock
           self: bdemu
       - name: Point libfreemkv at THIS commit

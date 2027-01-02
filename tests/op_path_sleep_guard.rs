@@ -1,8 +1,8 @@
 //! Op-path sleep guard (Stop design v5 §5.8): "Ban `std::thread::sleep` on op
-//! paths: unlock `src/{aacs,css,ld}` ... Use `Halt::wait` / `pause` instead."
+//! paths ... Use `Halt::wait` / `pause` instead."
 //!
 //! Every production (non-`#[cfg(test)]`) line under `src/aacs`, `src/css` and
-//! `src/ld` is scanned for the substring `thread::sleep(` (catching both
+//! `src/freemkv` is scanned for the substring `thread::sleep(` (catching both
 //! `std::thread::sleep(` and an already-imported `thread::sleep(`). A raw sleep
 //! on these op paths can't be cancelled; [`ScsiTransport::pause`] (which a
 //! cancellable host wires to `Halt::wait`) is the sanctioned replacement.
@@ -83,12 +83,12 @@ fn op_path_hits(src: &str) -> Vec<usize> {
 }
 
 /// Guard: no raw `thread::sleep(` in production code under `src/aacs`,
-/// `src/css` or `src/ld` (Stop design v5 §5.8). Use `pause` / `Halt::wait`.
+/// `src/css` or `src/freemkv` (Stop design v5 §5.8). Use `pause` / `Halt::wait`.
 #[test]
 fn no_raw_sleep_on_unlock_op_paths() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
-    for sub in ["src/aacs", "src/css", "src/ld"] {
+    for sub in ["src/aacs", "src/css", "src/freemkv"] {
         rs_files(&root.join(sub), &mut files);
     }
     assert!(

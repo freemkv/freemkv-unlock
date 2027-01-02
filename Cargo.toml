@@ -6,14 +6,10 @@ rust-version = "1.88"
 license = "MIT"
 description = "Unlock layer for the freemkv toolchain: the Unlocker contract + self-contained firmware/AACS/CSS unlocker modules. libfreemkv depends on this and drives its own list of unlockers through that trait."
 repository = "https://github.com/freemkv/freemkv-unlock"
-# NEVER crates.io: this crate carries drive firmware. Consumed only by git tag.
+# Not on crates.io: consumed only by git tag.
 publish = false
 
 [features]
-# Off by default. Exposes ld's unlock-handshake wire format (`UNLOCK_MARKER`,
-# `is_unlock_read_buffer`) for the bdemu test-emulator, which impersonates an
-# ld-unlockable drive. Real clients never enable it and keep the generic API.
-emulation = []
 # Off by default, for dev-dependencies only: synthetic AACS certificates and an unlocker
 # that trusts the synthetic authority that signed them (`test_util`). A release build
 # never enables it, so it knows only the real authority.
@@ -21,8 +17,6 @@ test-util = []
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-base64 = "0.23"
 tracing = "0.1"
 num-bigint = "0.5"
 num-traits = "0.2"
@@ -38,6 +32,9 @@ zeroize = { version = "1", features = ["derive"] }
 pioneer-optical = { version = "0.12.3", features = ["firmware-info", "drive"] }
 h8-asm = "0.5"
 anyhow = "1"
+
+[dev-dependencies]
+serde_json = "1"
 
 [lints.clippy]
 uninlined_format_args = "allow"

@@ -120,7 +120,7 @@ jobs:
           workspaces: freemkv-unlock
       - run: cargo test --release --tests
         working-directory: freemkv-unlock
-      # The emulation feature compiles nowhere else on this platform.
+      # The test-util feature compiles nowhere else on this platform.
       - run: cargo build --release --tests --all-features
         working-directory: freemkv-unlock
 
@@ -173,7 +173,7 @@ jobs:
       - run: cargo build --release --tests
         shell: bash
         working-directory: freemkv-unlock
-      # The emulation feature compiles nowhere else on this platform.
+      # The test-util feature compiles nowhere else on this platform.
       - run: cargo build --release --tests --all-features
         shell: bash
         working-directory: freemkv-unlock
