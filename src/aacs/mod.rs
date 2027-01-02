@@ -22,7 +22,6 @@ pub use supply::{CertRouteFailure, HostCertSupply, SupplyStopped};
 use aes::Aes128;
 use aes::cipher::{Array, BlockCipherDecrypt, KeyInit};
 
-use crate::firmware::{ArmRecipe, FirmwareControl, FirmwareError};
 use crate::scsi::ScsiTransport;
 use crate::{DiscKind, HostCert, UnlockCtx, UnlockError, Unlocked, Unlocker};
 
@@ -44,11 +43,6 @@ pub(crate) fn aes_ecb_decrypt(key: &[u8; 16], data: &[u8; 16]) -> [u8; 16] {
 /// libfreemkv.
 pub struct AacsUnlocker {
     host_certs: Vec<HostCert>,
-    /// Opt-in: a freemkv firmware recipe to ARM the drive with before the cert
-    /// AKE. `None` (the default) keeps behaviour byte-identical to a stock host
-    /// — the drive is never touched with a vendor command. See
-    /// [`AacsUnlocker::arm_before_unlock`].
-    arm: Option<ArmRecipe>,
     /// TEST-ONLY seam: a self-generated AACS 1.0 LA anchor to run the cert AKE
     /// under. Production verifies against the real compiled-in anchor, which no
     /// synthetic drive emulator can sign for, so the end-to-end unlock tests
@@ -62,7 +56,6 @@ impl AacsUnlocker {
     pub fn new(host_certs: Vec<HostCert>) -> Self {
         AacsUnlocker {
             host_certs,
-            arm: None,
             #[cfg(any(test, feature = "test-util"))]
             test_v1_anchor: None,
         }
@@ -103,20 +96,12 @@ impl AacsUnlocker {
     /// [`AacsUnlocker::new`] is not used). Each source is asked only when the ones before
     /// it did not open the drive, and gives one certificate: the best of those that pass
     /// every host-side check. At most three reach the drive. The caller has established
-    /// that the disc is AACS. An opted-in arm works as in [`Unlocker::unlock`].
+    /// that the disc is AACS.
     pub fn unlock_from(
         &self,
         scsi: &mut dyn ScsiTransport,
         supply: &mut dyn HostCertSupply,
     ) -> std::result::Result<Unlocked, CertRouteFailure> {
-        // The arm and the bare VID read fail only on a dead bus.
-        if self
-            .maybe_arm(scsi)
-            .map_err(|_| CertRouteFailure::Transport)?
-        {
-            let vid = crate::vid::read_aacs_vid(scsi).map_err(|_| CertRouteFailure::Transport)?;
-            return Ok(Unlocked { vid, bus_key: None });
-        }
         self.run_route(scsi, supply).map(unlocked)
     }
 
@@ -138,59 +123,6 @@ impl AacsUnlocker {
             );
         }
         handshake::run_cert_route(scsi, supply)
-    }
-
-    /// Opt IN (off by default) to arming a freemkv drive with `recipe` via
-    /// [`FirmwareControl::arm`] before the cert AKE; non-freemkv or unsupported
-    /// firmware gets only IDENTITY. An `Encryption=off` recipe (`BypassBd`,
-    /// `BypassUhd`, `OemUhd`) pre-authenticates and de-busses the drive, so no
-    /// cert is needed and `unlock()` returns the bare-read VID with no bus key.
-    /// [`ArmRecipe::OemBd`] (`Hrl=off`) lets a revoked cert through the AKE. A
-    /// recipe refused midway is not rolled back: its earlier SETs stay in RAM.
-    pub fn arm_before_unlock(mut self, recipe: ArmRecipe) -> Self {
-        self.arm = Some(recipe);
-        self
-    }
-
-    /// If arming is opted-in, apply the recipe. `Ok(true)` only when an
-    /// `Encryption=off` recipe armed (drive pre-authenticated + de-bussed).
-    /// Unsupported firmware or a refused recipe is `Ok(false)` (a refusal may
-    /// leave earlier SETs applied, so it logs at warn); a dead bus aborts.
-    fn maybe_arm(&self, scsi: &mut dyn ScsiTransport) -> std::result::Result<bool, UnlockError> {
-        let Some(recipe) = self.arm else {
-            return Ok(false);
-        };
-        match FirmwareControl::new(scsi).arm(recipe) {
-            Ok(()) => {
-                tracing::debug!(
-                    target: "freemkv::disc",
-                    phase = "aacs_arm_applied",
-                    recipe = ?recipe,
-                    "freemkv firmware armed before the cert AKE"
-                );
-                Ok(recipe.disables_encryption())
-            }
-            Err(FirmwareError::Transport) => Err(UnlockError::Transport),
-            Err(FirmwareError::UnsupportedFirmware) => {
-                tracing::debug!(
-                    target: "freemkv::disc",
-                    phase = "aacs_arm_unsupported",
-                    recipe = ?recipe,
-                    "not supported freemkv firmware; plain cert AKE"
-                );
-                Ok(false)
-            }
-            Err(e) => {
-                tracing::warn!(
-                    target: "freemkv::disc",
-                    phase = "aacs_arm_recipe_refused",
-                    recipe = ?recipe,
-                    error = ?e,
-                    "arm recipe refused (earlier SETs stay applied); plain cert AKE"
-                );
-                Ok(false)
-            }
-        }
     }
 }
 
@@ -223,8 +155,7 @@ impl Unlocker for AacsUnlocker {
 
     /// Remove AACS bus encryption via the host-cert handshake. Like every other
     /// unlocker this DOES unlock the drive — just with a cert + AKE instead of a
-    /// vendor CDB. `Some` on a successful handshake (VID + bus key learned), or
-    /// after an opted-in `Encryption=off` arm (bare VID, no bus key);
+    /// vendor CDB. `Some` on a successful handshake (VID + bus key learned);
     /// `None` on a non-AACS disc, no usable cert, or a rejected handshake (fall
     /// through); `Err(Transport)` on a dead bus.
     fn unlock(
@@ -234,12 +165,6 @@ impl Unlocker for AacsUnlocker {
     ) -> std::result::Result<Option<Unlocked>, UnlockError> {
         if ctx.kind != DiscKind::Aacs {
             return Ok(None);
-        }
-        // Opt-in arm (no-op by default). Encryption=off leaves the drive
-        // pre-authenticated and de-bussed: no cert AKE, and no bus key to apply.
-        if self.maybe_arm(scsi)? {
-            let vid = crate::vid::read_aacs_vid(scsi)?;
-            return Ok(Some(Unlocked { vid, bus_key: None }));
         }
         if self.host_certs.is_empty() {
             // No host cert to authenticate with — fall through.
