@@ -203,6 +203,9 @@ const AACS_LA_PUB_Y: [u8; 20] = [
     0x91, 0x7F, 0x6A, 0x27,
 ];
 
+/// Both halves, as the checks take them.
+pub(crate) const AACS_LA: (&[u8; 20], &[u8; 20]) = (&AACS_LA_PUB_X, &AACS_LA_PUB_Y);
+
 // ── Elliptic curve arithmetic over GF(p) ───────────────────────────────────
 
 #[derive(Clone, Debug)]
@@ -1407,26 +1410,32 @@ fn ct_eq_16(a: &[u8; 16], b: &[u8; 16]) -> bool {
 
 /// Read Volume ID after successful authentication.
 pub fn read_volume_id(session: &mut dyn ScsiTransport, auth: &mut AacsAuth) -> Result<[u8; 16]> {
-    // REPORT DISC STRUCTURE format 0x80
-    let cdb = cdb_report_disc_structure(auth.agid, 0x80, 36);
+    let vid = read_media_id(session, auth, 0x80)?;
+    auth.volume_id = Some(vid);
+    Ok(vid)
+}
+
+/// The Volume ID (READ DISC STRUCTURE format 0x80) or the Pre-recorded Media Serial Number
+/// (0x81) of the login `auth`: both come with a MAC under the bus key. Common book 0.953,
+/// 4.4, 4.5 and Tables 4-15, 4-16.
+fn read_media_id(session: &mut dyn ScsiTransport, auth: &AacsAuth, format: u8) -> Result<[u8; 16]> {
+    let cdb = cdb_report_disc_structure(auth.agid, format, 36);
     let response =
         scsi_read(session, &cdb, 36).map_err(|e| handshake_err(e, Error::AacsVidRead))?;
 
-    let mut vid = [0u8; 16];
+    let mut id = [0u8; 16];
     let mut mac = [0u8; 16];
-    vid.copy_from_slice(&response[4..20]);
+    id.copy_from_slice(&response[4..20]);
     mac.copy_from_slice(&response[20..36]);
 
-    // Verify MAC = AES-CMAC(VID, bus_key), constant-time: a malicious USB
+    // Verify MAC = AES-CMAC(ID, bus_key), constant-time: a malicious USB
     // bridge could otherwise time a `!=` short-circuit to learn the MAC
     // prefix byte by byte.
-    let calc_mac = aes_cmac_16(&vid, &auth.bus_key);
+    let calc_mac = aes_cmac_16(&id, &auth.bus_key);
     if !ct_eq_16(&calc_mac, &mac) {
         return Err(Error::AacsVidMac);
     }
-
-    auth.volume_id = Some(vid);
-    Ok(vid)
+    Ok(id)
 }
 
 /// Read data keys after successful authentication (for AACS 2.0 bus encryption).
@@ -1506,7 +1515,7 @@ pub fn run_cert_handshake(
     run_cert_handshake_with_anchors(
         scsi,
         host_certs,
-        (&AACS_LA_PUB_X, &AACS_LA_PUB_Y),
+        AACS_LA,
         (&AACS2_LA_PUB_X, &AACS2_LA_PUB_Y),
         AACS2_P256_EXPERIMENTAL,
     )
@@ -1880,7 +1889,7 @@ fn v1_cert_fault(hc: &crate::HostCert, la: (&[u8; 20], &[u8; 20])) -> Option<&'s
 /// The name of the first check an AACS 1.0 host certificate fails (length, type, length field,
 /// signature by the built-in AACS LA key, private key), or `None` when a drive can accept it.
 pub fn aacs1_host_cert_fault(hc: &crate::HostCert) -> Option<&'static str> {
-    v1_cert_fault(hc, (&AACS_LA_PUB_X, &AACS_LA_PUB_Y))
+    v1_cert_fault(hc, AACS_LA)
 }
 
 /// The one certificate of a source that may be sent, and whether the disc's revocation
@@ -1976,7 +1985,7 @@ pub(crate) fn run_cert_route(
     run_cert_route_with_anchors(
         scsi,
         supply,
-        (&AACS_LA_PUB_X, &AACS_LA_PUB_Y),
+        AACS_LA,
         (&AACS2_LA_PUB_X, &AACS2_LA_PUB_Y),
         AACS2_P256_EXPERIMENTAL,
     )
@@ -2063,6 +2072,51 @@ pub(crate) fn run_cert_route_with_anchors(
     } else {
         CertRouteFailure::NoHostCert
     })
+}
+
+/// The Pre-recorded Media Serial Number, in a login of its own: the drive ends a login with
+/// the read of an ID (MMC-6 4.22.4.2). Certificates are picked as in [`run_cert_route`].
+/// `None` when the disc has no number or no login worked. The value identifies one copy of
+/// a disc, so it is never logged. Common book 0.953, 4.5.
+pub(crate) fn read_media_serial(
+    scsi: &mut dyn ScsiTransport,
+    supply: &mut dyn HostCertSupply,
+    la: (&[u8; 20], &[u8; 20]),
+) -> std::result::Result<Option<[u8; 16]>, CertRouteFailure> {
+    let (mut source, mut tried) = (0usize, 0usize);
+    while tried < MAX_CERT_ATTEMPTS {
+        let certs = match supply.next_source() {
+            Ok(Some(certs)) => certs,
+            Ok(None) => break,
+            Err(SupplyStopped) => return Err(CertRouteFailure::Stopped),
+        };
+        source += 1;
+        let Some((hc, _)) = pick_host_cert(&certs, source - 1, la, supply) else {
+            continue;
+        };
+        let backoff = std::time::Duration::from_millis(PER_CERT_BACKOFF_MS);
+        if tried > 0 && scsi.pause(backoff).is_err() {
+            return Err(CertRouteFailure::Stopped);
+        }
+        tried += 1;
+        let read = match aacs1_ake(scsi, &hc.private_key, &hc.certificate, la.0, la.1) {
+            Ok((auth, mut guard)) => read_media_id(&mut *guard, &auth, 0x81),
+            Err(V1Fail::Other(e)) if e.is_scsi_transport_failure() => Err(e),
+            // No other certificate can help.
+            Err(
+                V1Fail::DriveCert
+                | V1Fail::Other(Error::AacsAgidAlloc | Error::AacsDriveIncompatible),
+            ) => break,
+            Err(V1Fail::Other(_)) => continue,
+        };
+        return match read {
+            Ok(id) if id == [0x00; 16] || id == [0xFF; 16] => Ok(None),
+            Ok(id) => Ok(Some(id)),
+            Err(e) if e.is_scsi_transport_failure() => Err(CertRouteFailure::Transport),
+            Err(_) => Ok(None),
+        };
+    }
+    Ok(None)
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────

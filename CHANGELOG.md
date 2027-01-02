@@ -2,6 +2,10 @@
 
 ## [1.9.0] — UNRELEASED
 
+### Added
+
+- New `AacsUnlocker::read_media_serial`: the serial number of a pressed disc (Pre-recorded Media Serial Number), in a login of its own. An unlock does not ask for it, and the value is never logged.
+
 ### Changed
 
 - A host certificate is no longer printed in debug output, only its length.

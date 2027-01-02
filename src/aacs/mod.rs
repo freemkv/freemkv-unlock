@@ -140,6 +140,22 @@ impl AacsUnlocker {
         handshake::run_cert_route(scsi, supply)
     }
 
+    /// The Pre-recorded Media Serial Number of a pressed disc, which few discs have. It logs
+    /// in once more, so call it only for a report, never for a scan or a rip. `None`: the disc
+    /// has none, or no certificate of `supply` opened the drive. An error is a dead bus or a
+    /// Stop. The number identifies one copy of a disc: do not log it.
+    pub fn read_media_serial(
+        &self,
+        scsi: &mut dyn ScsiTransport,
+        supply: &mut dyn HostCertSupply,
+    ) -> std::result::Result<Option<[u8; 16]>, CertRouteFailure> {
+        #[cfg(any(test, feature = "test-util"))]
+        if let Some((ax, ay)) = &self.test_v1_anchor {
+            return handshake::read_media_serial(scsi, supply, (ax, ay));
+        }
+        handshake::read_media_serial(scsi, supply, handshake::AACS_LA)
+    }
+
     /// Opt IN (off by default) to arming a freemkv drive with `recipe` via
     /// [`FirmwareControl::arm`] before the cert AKE; non-freemkv or unsupported
     /// firmware gets only IDENTITY. An `Encryption=off` recipe (`BypassBd`,
