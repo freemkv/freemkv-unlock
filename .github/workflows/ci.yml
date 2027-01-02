@@ -146,6 +146,7 @@ jobs:
       - uses: freemkv/.github/.github/actions/checkout-siblings@v1
         with:
           checkout: libfreemkv bdemu
+          ref: remove/libredrive
           patch: libfreemkv freemkv-unlock
           self: bdemu
       - name: Point libfreemkv at THIS commit
