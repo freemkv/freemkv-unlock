@@ -355,3 +355,88 @@ fn a_stop_ends_the_route_in_a_source_s_wait_and_between_attempts() {
     assert_eq!(sent(&t).len(), 1);
     assert_eq!(t.log.last(), Some(&Ev::PauseRefused(SECOND)));
 }
+
+// ── The Pre-recorded Media Serial Number: a call of its own ─────────────────
+
+const SERIAL: [u8; 16] = [4, 0xA1, 0xB2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+fn serial(
+    t: &mut dyn ScsiTransport,
+    sources: &mut Sources,
+) -> std::result::Result<Option<[u8; 16]>, CertRouteFailure> {
+    test_util::unlocker().read_media_serial(t, sources)
+}
+
+/// The READ DISC STRUCTURE formats the drive was asked for.
+fn formats(t: &StopFake<DriveEmu>) -> Vec<u8> {
+    let reads = t.inner.cdbs.iter().filter(|c| c[0] == 0xAD);
+    reads.map(|c| c[7]).collect()
+}
+
+fn one_source() -> Sources {
+    Sources::new(vec![vec![test_util::host_cert(A, true)]])
+}
+
+#[test]
+fn the_serial_number_takes_one_login_and_one_read() {
+    let mut t = drive(|e| e.serial = Some(SERIAL));
+    assert_eq!(serial(&mut t, &mut one_source()), Ok(Some(SERIAL)));
+    assert_eq!(formats(&t), [0x81]);
+    assert_eq!(agid_ledger(&t.log), (1, false), "the AGID is released");
+}
+
+/// What a scan or a rip runs never asks for the number, also on a disc that has one.
+#[test]
+fn an_unlock_never_asks_for_the_serial_number() {
+    let mut t = drive(|e| e.serial = Some(SERIAL));
+    route(&mut t, &mut one_source()).expect("opened");
+    assert_eq!(formats(&t), [0x80, 0x84]);
+}
+
+/// A disc without the number, one the drive answers with filler, and a value whose MAC does
+/// not fit the bus key (Common book 0.953, 4.5 step 6) are all "no number".
+#[test]
+fn a_disc_without_a_serial_number_gives_none() {
+    let cases: [Break; 4] = [
+        |e| e.serial = None,
+        |e| e.serial = Some([0; 16]),
+        |e| e.serial = Some([0xFF; 16]),
+        |e| (e.serial, e.bad_vid_mac) = (Some(SERIAL), true),
+    ];
+    for (i, setup) in cases.into_iter().enumerate() {
+        let mut t = drive(setup);
+        assert_eq!(serial(&mut t, &mut one_source()), Ok(None), "case {i}");
+        assert_eq!(formats(&t), [0x81], "case {i}");
+        assert_eq!(agid_ledger(&t.log), (1, false), "case {i}");
+    }
+}
+
+#[test]
+fn without_a_login_there_is_no_serial_number() {
+    let mut t = drive(|e| e.serial = Some(SERIAL));
+    assert_eq!(serial(&mut t, &mut Sources::new(vec![])), Ok(None));
+    assert!(t.inner.cdbs.is_empty(), "no certificate, no command");
+
+    // A refused certificate: the next source's is tried a second later, three at most.
+    let mut t = drive(|e| (e.serial, e.revoke_cert_sends) = (Some(SERIAL), 1));
+    let sources = || {
+        let ids = [A, B, C, [9; 6]];
+        Sources::new(ids.map(|id| vec![test_util::host_cert(id, true)]).into())
+    };
+    assert_eq!(serial(&mut t, &mut sources()), Ok(Some(SERIAL)));
+    assert_eq!(pauses(&t), [SECOND]);
+    let mut t = drive(|e| (e.serial, e.revoke_cert_sends) = (Some(SERIAL), 9));
+    assert_eq!(serial(&mut t, &mut sources()), Ok(None));
+    assert_eq!((sent(&t).len(), formats(&t).len()), (3, 0));
+}
+
+#[test]
+fn a_dead_bus_and_a_stop_end_the_serial_number_read() {
+    let mut t = drive(|e| (e.serial, e.fault_on_vid_read) = (Some(SERIAL), true));
+    let r = serial(&mut t, &mut one_source());
+    assert_eq!(r, Err(CertRouteFailure::Transport));
+    let mut stopped = one_source();
+    stopped.stop = true;
+    let r = serial(&mut drive(|_| {}), &mut stopped);
+    assert_eq!(r, Err(CertRouteFailure::Stopped));
+}

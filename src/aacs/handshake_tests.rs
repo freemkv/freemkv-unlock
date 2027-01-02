@@ -463,6 +463,8 @@ pub(crate) struct DriveEmu {
     eph_x: [u8; 20],
     eph_y: [u8; 20],
     vid: [u8; 16],
+    /// The Pre-recorded Media Serial Number; `None` refuses its read.
+    pub(crate) serial: Option<[u8; 16]>,
     bus_key: Option<[u8; 16]>,
     /// The nonce the drive issues at step 5, which the host must sign at
     /// step 7 (over `drive_nonce || host_key_point_x || host_key_point_y`).
@@ -537,6 +539,7 @@ impl DriveEmu {
             eph_x,
             eph_y,
             vid: [0x5Au8; 16],
+            serial: None,
             bus_key: None,
             drive_nonce,
             host_nonce: [0u8; 20],
@@ -660,7 +663,7 @@ impl ScsiTransport for DriveEmu {
                 ok(vec![], data)
             }
             crate::scsi::SCSI_READ_DISC_STRUCTURE => match cdb[7] {
-                0x80 => {
+                0x80 | 0x81 if cdb[7] == 0x80 || self.serial.is_some() => {
                     if self.fault_on_vid_read {
                         return Err(crate::scsi::ScsiError {
                             status: crate::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
@@ -669,18 +672,22 @@ impl ScsiTransport for DriveEmu {
                     }
                     // MMC-6 4.22.4.2: the drive ends the login with this read.
                     let bus = self.bus_key.take().expect("bus key derived at step 8");
-                    self.vid_read = true;
-                    let mut mac = aes_cmac_16(&self.vid, &bus);
+                    let id = match cdb[7] {
+                        0x80 => self.vid,
+                        _ => self.serial.unwrap(),
+                    };
+                    self.vid_read |= cdb[7] == 0x80;
+                    let mut mac = aes_cmac_16(&id, &bus);
                     if self.bad_vid_mac {
                         mac[0] ^= 0xFF; // corrupt the MAC → Error::AacsVidMac
                     }
                     let mut r = vec![0u8; 36];
-                    r[4..20].copy_from_slice(&self.vid);
+                    r[4..20].copy_from_slice(&id);
                     r[20..36].copy_from_slice(&mac);
                     ok(r, data)
                 }
-                // format 0x84 after the login has ended: refused (6F/01, KEY NOT PRESENT).
-                _ if self.bus_key.take().is_none() => {
+                // Format 0x84 after the login has ended, or no serial number: refused (6F/01).
+                _ if self.bus_key.take().is_none() || cdb[7] == 0x81 => {
                     let mut sense = [0u8; 32];
                     (sense[2], sense[12], sense[13]) = (0x05, 0x6F, 0x01);
                     Ok(crate::scsi::ScsiResult {
