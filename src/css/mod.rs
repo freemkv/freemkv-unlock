@@ -1,47 +1,46 @@
-//! CSS drive bus-authentication — read-unlock primitive.
+//! CSS drive bus authentication, which opens scrambled-sector reads.
 //!
-//! A CSS-enforcing DVD drive refuses to return scrambled sectors until a
-//! CSS bus-auth handshake has set its Authentication Success Flag (ASF=1).
-//! [`unlock_css_reads`] runs that bus-auth challenge-response (which is what
-//! actually opens scrambled-sector reads), then a best-effort, non-fatal
-//! disc-key REPORT KEY. The bytes are NOT used as keys: descrambling here is
-//! keyless — the descramble title key is recovered directly from the stream,
-//! so no device or player key is derived or needed.
+//! A DVD drive that enforces CSS refuses to return scrambled sectors until a bus-auth
+//! handshake has set its Authentication Success Flag (ASF=1). No key is derived from it: the
+//! consumer descrambles without one, recovering the title key from the stream.
 
-mod error;
-use crate::css::error::{Error, Result, step_err};
-use crate::scsi::{AgidGuard, DataDirection, ScsiTransport};
+use crate::scsi::{
+    AgidGuard, DataDirection, SCSI_GET_CONFIGURATION, SCSI_READ_DISC_STRUCTURE, SCSI_REPORT_KEY,
+    SCSI_SEND_KEY, ScsiError, ScsiTransport, is_dead_bus,
+};
+use crate::{UnlockCtx, UnlockError, Unlocked, Unlocker};
 
-// Issue ONE CSS bus-auth CDB, honouring the transport contract: treats a
-// non-zero status as CssAuthFailed and checks bytes_transferred >= min_bytes
-// rather than trusting an unfilled buffer.
+type Result<T> = std::result::Result<T, UnlockError>;
+
+/// Only a dead bus aborts; any other failure means this unlocker did not apply.
+fn step_err(e: ScsiError) -> UnlockError {
+    if is_dead_bus(&e) {
+        UnlockError::Transport
+    } else {
+        UnlockError::NotApplicable
+    }
+}
+
+/// Issue one CSS CDB. A drive sense or fewer than `min_bytes` is a refusal: the buffer would
+/// be our own zero fill.
 fn css_scsi(
     scsi: &mut dyn ScsiTransport,
-    cdb: &[u8],
+    cdb: &[u8; 12],
     dir: DataDirection,
     buf: &mut [u8],
     min_bytes: usize,
 ) -> Result<()> {
     let r = scsi.execute(cdb, dir, buf, 5_000).map_err(step_err)?;
-    if r.status != 0 {
+    if r.status != 0 || r.bytes_transferred < min_bytes {
         tracing::debug!(
             target: "freemkv::css",
-            phase = "css_step_check_condition",
-            opcode = cdb.first().copied().unwrap_or(0),
+            phase = "css_step_refused",
+            opcode = cdb[0],
             status = r.status,
-            "CSS bus-auth step returned a drive sense"
-        );
-        return Err(Error::CssAuthFailed);
-    }
-    if r.bytes_transferred < min_bytes {
-        tracing::debug!(
-            target: "freemkv::css",
-            phase = "css_step_short_response",
-            opcode = cdb.first().copied().unwrap_or(0),
             bytes_transferred = r.bytes_transferred,
-            "CSS bus-auth step returned a short response"
+            "CSS step returned a drive sense or a short response"
         );
-        return Err(Error::CssAuthFailed);
+        return Err(UnlockError::NotApplicable);
     }
     Ok(())
 }
@@ -131,59 +130,23 @@ const VARIANTS: [u8; 32] = [
 
 const SECRET: [u8; 5] = [0x55, 0xD6, 0xC4, 0xC5, 0x28];
 
-const PERM_CHALLENGE: [[usize; 10]; 3] = [
+// By key type: 0 is Key1 (the drive's answer), 1 is Key2 (ours).
+const PERM_CHALLENGE: [[usize; 10]; 2] = [
     [1, 3, 0, 7, 5, 2, 9, 6, 4, 8],
     [6, 1, 9, 3, 8, 5, 7, 4, 0, 2],
-    [4, 0, 3, 5, 7, 2, 8, 6, 1, 9],
 ];
 
-const PERM_VARIANT: [[u8; 32]; 2] = [
-    [
-        0x0A, 0x08, 0x0E, 0x0C, 0x0B, 0x09, 0x0F, 0x0D, 0x1A, 0x18, 0x1E, 0x1C, 0x1B, 0x19, 0x1F,
-        0x1D, 0x02, 0x00, 0x06, 0x04, 0x03, 0x01, 0x07, 0x05, 0x12, 0x10, 0x16, 0x14, 0x13, 0x11,
-        0x17, 0x15,
-    ],
-    [
-        0x12, 0x1A, 0x16, 0x1E, 0x02, 0x0A, 0x06, 0x0E, 0x10, 0x18, 0x14, 0x1C, 0x00, 0x08, 0x04,
-        0x0C, 0x13, 0x1B, 0x17, 0x1F, 0x03, 0x0B, 0x07, 0x0F, 0x11, 0x19, 0x15, 0x1D, 0x01, 0x09,
-        0x05, 0x0D,
-    ],
+/// The variant permutation of Key2; Key1 uses the variant itself.
+const PERM_VARIANT: [u8; 32] = [
+    0x0A, 0x08, 0x0E, 0x0C, 0x0B, 0x09, 0x0F, 0x0D, 0x1A, 0x18, 0x1E, 0x1C, 0x1B, 0x19, 0x1F, 0x1D,
+    0x02, 0x00, 0x06, 0x04, 0x03, 0x01, 0x07, 0x05, 0x12, 0x10, 0x16, 0x14, 0x13, 0x11, 0x17, 0x15,
 ];
 
-// ── Public API ────────────────────────────────────────────────────────────
+// ── Unlocker ──────────────────────────────────────────────────────────────
 
-/// CSS bus-auth **unlock** primitive.
-///
-/// Runs the bus-auth challenge-response (which sets the drive's ASF=1 and is
-/// what actually unlocks scrambled-sector reads), then a best-effort,
-/// non-fatal disc-key REPORT KEY. The title-key REPORT KEY is NOT issued: it
-/// is unnecessary (descrambling is keyless — the key is recovered directly
-/// from the data, so no device key is derived) and its hard failure on some
-/// USB bridges used to abort the whole unlock (the 7014 bug). The bytes are
-/// discarded.
-pub fn unlock_css_reads(scsi: &mut dyn ScsiTransport, lba: u32) -> Result<()> {
-    let t0 = std::time::Instant::now();
-    tracing::info!(target: "freemkv::css", phase = "unlock_css_reads", lba, "begin");
-    let r = unlock_css_reads_inner(scsi, lba);
-    tracing::info!(
-        target: "freemkv::css",
-        phase = "unlock_css_reads",
-        lba,
-        ok = r.is_ok(),
-        elapsed_ms = t0.elapsed().as_millis() as u64,
-        "end"
-    );
-    r
-}
-
-/// The DVD unlocker (registry name `"DVD"`) — the DVD peer of the firmware and
-/// AACS-cert unlockers in the uniform [`crate::Unlocker`] registry. It removes
-/// the DVD scrambled-read barrier (drive ASF=1) via bus-auth and learns no VID
-/// or bus key — descrambling is keyless: the key is recovered directly from
-/// the data downstream. Named for the medium it unlocks (DVD), not the CSS
-/// scheme: the bus-auth is required to read a CSS-protected DVD at all, whether
-/// or not any given sector turns out to be scrambled. Lives in the `css` module
-/// beside the CSS-scheme primitives it drives.
+/// Unlocks scrambled-sector reads of a DVD. Named for the medium, not for CSS: the bus-auth
+/// runs on any DVD, whether or not its content is scrambled.
+#[derive(Default)]
 pub struct DvdUnlocker;
 
 impl DvdUnlocker {
@@ -192,33 +155,15 @@ impl DvdUnlocker {
     }
 }
 
-impl Default for DvdUnlocker {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl crate::Unlocker for DvdUnlocker {
+impl Unlocker for DvdUnlocker {
     fn name(&self) -> &'static str {
-        // "DVD" names the medium this bus-auth unlocks, not the CSS scheme:
-        // the bus-auth runs on any DVD regardless of whether the content is
-        // actually scrambled.
         "DVD"
     }
 
-    /// CSS removes the scrambled-sector barrier via bus-auth. Self-guards
-    /// against the hardware (below), so it declines cleanly (`Ok(None)`) when the
-    /// consumer iterates it on a non-DVD. `Some` once the bus-auth runs;
-    /// `Err(Transport)` on a dead bus. Yields no VID and no bus key (descrambling
-    /// is keyless — the returned `Unlocked` is empty).
-    fn unlock(
-        &self,
-        scsi: &mut dyn ScsiTransport,
-        _ctx: &crate::UnlockCtx,
-    ) -> std::result::Result<Option<crate::Unlocked>, crate::UnlockError> {
-        // Self-guard against the hardware, not just the caller-declared
-        // DiscKind: decline without issuing any CSS CDB when the drive doesn't
-        // report a DVD profile.
+    /// `Some` (with no Volume ID and no bus key) once the bus-auth ran. Asks the drive for its
+    /// current profile rather than trust the caller's disc kind, and sends no CSS command
+    /// unless it is a DVD's.
+    fn unlock(&self, scsi: &mut dyn ScsiTransport, _ctx: &UnlockCtx) -> Result<Option<Unlocked>> {
         if !mounted_disc_is_dvd(scsi)? {
             tracing::debug!(
                 target: "freemkv::css",
@@ -227,401 +172,194 @@ impl crate::Unlocker for DvdUnlocker {
             );
             return Ok(None);
         }
-        // Bus-auth unlocks scrambled-sector reads (the lba isn't consumed here;
-        // the disc-key REPORT KEY is best-effort). A refused handshake falls
-        // through (`fallthrough` → `Ok(None)`); only a dead bus is an `Err`.
-        crate::fallthrough(
-            unlock_css_reads(scsi, 0)
-                .map(|()| crate::Unlocked::default())
-                .map_err(crate::UnlockError::from),
-        )
+        crate::fallthrough(unlock_css_reads(scsi).map(|()| Unlocked::default()))
     }
 }
 
-// Probes GET CONFIGURATION current-profile (DVD family 0x0010..=0x001F) so
-// DvdUnlocker can self-verify against the drive rather than trust the
-// caller's DiscKind.
-fn mounted_disc_is_dvd(
-    scsi: &mut dyn ScsiTransport,
-) -> std::result::Result<bool, crate::UnlockError> {
+/// Whether GET CONFIGURATION reports a current profile of the DVD family (0x0010..=0x001F).
+/// A drive sense or a short reply means it cannot tell: not a DVD.
+fn mounted_disc_is_dvd(scsi: &mut dyn ScsiTransport) -> Result<bool> {
     // RT=0: the 8-byte feature header carries the Current Profile in bytes 6-7.
-    let cdb = [
-        crate::scsi::SCSI_GET_CONFIGURATION,
-        0x00,
-        0x00,
-        0x00,
-        0x00,
-        0x00,
-        0x00,
-        0x00,
-        0x08,
-        0x00,
-    ];
+    let cdb = [SCSI_GET_CONFIGURATION, 0, 0, 0, 0, 0, 0, 0, 8, 0];
     let mut buf = [0u8; 8];
-    match scsi.execute(&cdb, DataDirection::FromDevice, &mut buf, 5_000) {
-        Ok(r) if r.status == 0 && r.bytes_transferred >= 8 => {
-            let profile = ((buf[6] as u16) << 8) | buf[7] as u16;
-            Ok((0x0010..=0x001F).contains(&profile))
-        }
-        // A drive sense or a short reply genuinely means "can't tell / not a
-        // DVD" — decline, but say so.
-        Ok(r) => {
-            tracing::debug!(
-                target: "freemkv::css",
-                phase = "dvd_profile_probe_inconclusive",
-                status = r.status,
-                bytes_transferred = r.bytes_transferred,
-                "GET CONFIGURATION did not report a current profile"
-            );
-            Ok(false)
-        }
-        Err(e) => {
-            let err = crate::css::error::step_err(e);
+    let r = scsi
+        .execute(&cdb, DataDirection::FromDevice, &mut buf, 5_000)
+        .map_err(|e| {
+            let error = step_err(e);
             tracing::warn!(
                 target: "freemkv::css",
                 phase = "dvd_profile_probe_failed",
-                error_code = err.code(),
-                transport_failure = err.is_transport_failure(),
+                ?error,
                 "GET CONFIGURATION failed while probing for a DVD"
             );
-            Err(crate::UnlockError::from(err))
-        }
+            error
+        })?;
+    if r.status == 0 && r.bytes_transferred >= 8 {
+        return Ok((0x0010..=0x001F).contains(&u16::from_be_bytes([buf[6], buf[7]])));
     }
+    tracing::debug!(
+        target: "freemkv::css",
+        phase = "dvd_profile_probe_inconclusive",
+        status = r.status,
+        bytes_transferred = r.bytes_transferred,
+        "GET CONFIGURATION did not report a current profile"
+    );
+    Ok(false)
 }
 
-fn unlock_css_reads_inner(scsi: &mut dyn ScsiTransport, _lba: u32) -> Result<()> {
-    tracing::debug!(target: "freemkv::css", "css unlock: begin");
-    // The bus-auth challenge-response sets ASF=1, which is what opens
-    // scrambled-sector reads. It's the only required step, so a failure
-    // here is fatal.
-    let agid = establish_authenticated_session(scsi).inspect_err(|e| {
-        tracing::warn!(target: "freemkv::css", error_code = e.code(), "css unlock: bus authentication failed");
-    })?;
-    tracing::debug!(target: "freemkv::css", agid, "css unlock: bus authentication ok");
-    // Disc-key REPORT KEY: best-effort only, for firmware that ties part of
-    // its read-unlock to it; bytes are unused and failure is non-fatal.
-    if let Err(e) = read_disc_key(scsi, agid) {
-        tracing::debug!(target: "freemkv::css", error_code = e.code(), "css unlock: disc-key REPORT KEY skipped (non-fatal)");
+/// Run the bus-auth, the only required step, then a best-effort disc-key read: some firmware
+/// ties part of its read-unlock to it; its bytes are not used. The title-key REPORT KEY is
+/// not sent: its hard failure on some USB bridges aborted the whole unlock (the 7014 bug).
+fn unlock_css_reads(scsi: &mut dyn ScsiTransport) -> Result<()> {
+    let t0 = std::time::Instant::now();
+    tracing::info!(target: "freemkv::css", phase = "unlock_css_reads", "begin");
+    let r = establish_authenticated_session(scsi);
+    if let Ok(agid) = r
+        && let Err(error) = read_disc_key(scsi, agid)
+    {
+        tracing::debug!(target: "freemkv::css", ?error, "css unlock: disc key skipped (non-fatal)");
     }
-    tracing::debug!(target: "freemkv::css", "css unlock: ok");
-    Ok(())
+    tracing::info!(
+        target: "freemkv::css",
+        phase = "unlock_css_reads",
+        error = ?r.as_ref().err(),
+        elapsed_ms = t0.elapsed().as_millis() as u64,
+        "end"
+    );
+    r.map(|_| ())
 }
 
-// ── Step 1: Bus Authentication ────────────────────────────────────────────
-
-// Runs the CSS bus-auth handshake to set ASF=1 (invalidate AGIDs, allocate,
-// challenge/response). Returns the AGID, still held (D9); no bus key is derived.
+/// Set ASF=1. Returns the AGID, still held for [`read_disc_key`] (stop-design-v5 §2.3, D9).
 fn establish_authenticated_session(scsi: &mut dyn ScsiTransport) -> Result<u8> {
-    // Invalidate all AGIDs via REPORT KEY format 0x3F. This is also what makes
-    // an abandoned AGID self-heal — which is not a reason to abandon one. Plain
-    // `execute`: nothing is held yet, so a Stop refuses these (stop-design-v5 §2.3).
-    for agid in 0..4u8 {
-        invalidate_agid(scsi, agid);
+    // Free any AGID an earlier session abandoned. Plain `execute`: nothing is held yet, so a
+    // Stop refuses these (stop-design-v5 §2.3).
+    for agid in 0..4 {
+        let _ = scsi.execute(
+            &agid_release_cdb(agid),
+            DataDirection::FromDevice,
+            &mut [0u8; 8],
+            5_000,
+        );
     }
 
-    // Allocate AGID
     let mut buf = [0u8; 8];
-    css_scsi(
-        scsi,
-        &report_key_cdb(0, 0x00, 8),
-        DataDirection::FromDevice,
-        &mut buf,
-        8,
-    )?;
-    let agid = (buf[7] >> 6) & 0x03;
+    let allocate = key_cdb(SCSI_REPORT_KEY, 0, 0x00, 8);
+    css_scsi(scsi, &allocate, DataDirection::FromDevice, &mut buf, 8)?;
+    let agid = buf[7] >> 6;
 
     // From here on we hold the AGID: a failure drops the guard, which releases
     // it even after a Stop (SS-7, evidence: libaacs mmc.c AGID invalidation).
     let mut guard = AgidGuard::new(scsi, agid, agid_release_cdb(agid));
     authenticate_with_agid(&mut *guard, agid)?;
-    // D9 (stop-design-v5 §2.3 "defused on success, so it is still held for
-    // `read_disc_key`"): hand the AGID over unreleased.
     Ok(guard.defuse())
 }
 
-/// REPORT KEY key format 0x3F for `agid` (invalidate / release it).
-fn agid_release_cdb(agid: u8) -> [u8; 12] {
-    let mut cdb = [0u8; 12];
-    cdb[0] = crate::scsi::SCSI_REPORT_KEY;
-    cdb[10] = (agid << 6) | 0x3F;
-    cdb
-}
-
-/// Best-effort invalidate of an AGID this session does not hold (the
-/// pre-allocation sweep).
-fn invalidate_agid(scsi: &mut dyn ScsiTransport, agid: u8) {
-    let mut buf = [0u8; 8];
-    let _ = scsi.execute(
-        &agid_release_cdb(agid),
-        DataDirection::FromDevice,
-        &mut buf,
-        5_000,
-    );
-}
-
-/// The challenge-response half of [`establish_authenticated_session`], with the
-/// AGID already allocated and held by the caller's [`AgidGuard`].
+/// The challenge-response, under an AGID the caller holds. Challenges and keys cross the bus
+/// in reverse byte order, from offset 4.
 fn authenticate_with_agid(scsi: &mut dyn ScsiTransport, agid: u8) -> Result<()> {
-    // Host sends challenge. The spec wants a fresh per-session random nonce,
-    // not a fixed constant — a predictable challenge weakens the bus-auth
-    // handshake.
-    let mut host_challenge = [0u8; 10];
-    {
-        use rand::Rng;
-        rand::rng().fill_bytes(&mut host_challenge);
-    }
-    let mut hc_buf = [0u8; 16];
-    hc_buf[0] = 0x00;
-    hc_buf[1] = 0x0E;
-    for i in 0..10 {
-        hc_buf[4 + i] = host_challenge[9 - i];
-    }
-    css_scsi(
-        scsi,
-        &send_key_cdb(agid, 0x01, 16),
-        DataDirection::ToDevice,
-        &mut hc_buf,
-        0,
-    )?;
+    // A fresh nonce per session: a predictable challenge weakens the handshake.
+    let host_challenge: [u8; 10] = rand::random();
+    let mut buf = [0u8; 16];
+    buf[1] = 0x0E;
+    buf[4..14].copy_from_slice(&host_challenge);
+    buf[4..14].reverse();
+    let cdb = key_cdb(SCSI_SEND_KEY, agid, 0x01, 16);
+    css_scsi(scsi, &cdb, DataDirection::ToDevice, &mut buf, 0)?;
 
-    // Get Key1 from drive
-    let mut dk_buf = [0u8; 12];
-    css_scsi(
-        scsi,
-        &report_key_cdb(agid, 0x02, 12),
-        DataDirection::FromDevice,
-        &mut dk_buf,
-        12,
-    )?;
-    let mut key1 = [0u8; 5];
-    for i in 0..5 {
-        key1[i] = dk_buf[4 + (4 - i)];
-    }
+    let mut buf = [0u8; 12];
+    let cdb = key_cdb(SCSI_REPORT_KEY, agid, 0x02, 12);
+    css_scsi(scsi, &cdb, DataDirection::FromDevice, &mut buf, 12)?;
+    buf[4..9].reverse();
+    // The drive does not say which variant it uses: the one that explains its Key1.
+    let variant = (0..32)
+        .find(|&v| crypt_key(0, v, &host_challenge) == buf[4..9])
+        .ok_or(UnlockError::NotApplicable)?;
 
-    // Brute-force variant (0-31)
-    let mut variant: Option<u8> = None;
-    for v in 0..32u8 {
-        if crypt_key(0, v, &host_challenge) == key1 {
-            variant = Some(v);
-            break;
-        }
-    }
-    let variant = variant.ok_or(Error::CssAuthFailed)?;
+    let mut buf = [0u8; 16];
+    let cdb = key_cdb(SCSI_REPORT_KEY, agid, 0x01, 16);
+    css_scsi(scsi, &cdb, DataDirection::FromDevice, &mut buf, 16)?;
+    let drive_challenge = std::array::from_fn(|i| buf[13 - i]);
 
-    // Get drive challenge
-    let mut dc_buf = [0u8; 16];
-    css_scsi(
-        scsi,
-        &report_key_cdb(agid, 0x01, 16),
-        DataDirection::FromDevice,
-        &mut dc_buf,
-        16,
-    )?;
-    let mut drive_challenge = [0u8; 10];
-    for i in 0..10 {
-        drive_challenge[i] = dc_buf[4 + (9 - i)];
-    }
-
-    // Compute Key2 and send it
-    let key2 = crypt_key(1, variant, &drive_challenge);
-    let mut hk_buf = [0u8; 12];
-    hk_buf[0] = 0x00;
-    hk_buf[1] = 0x0A;
-    for i in 0..5 {
-        hk_buf[4 + i] = key2[4 - i];
-    }
-    css_scsi(
-        scsi,
-        &send_key_cdb(agid, 0x03, 12),
-        DataDirection::ToDevice,
-        &mut hk_buf,
-        0,
-    )?;
-
-    // The authenticated session (ASF=1) is now established — scrambled-sector
-    // reads are unlocked. The CSS bus key would be CryptKey(2, variant,
-    // key1 || key2), but has no consumer (descrambling is keyless).
-    Ok(())
+    let mut buf = [0u8; 12];
+    buf[1] = 0x0A;
+    buf[4..9].copy_from_slice(&crypt_key(1, variant, &drive_challenge));
+    buf[4..9].reverse();
+    let cdb = key_cdb(SCSI_SEND_KEY, agid, 0x03, 12);
+    css_scsi(scsi, &cdb, DataDirection::ToDevice, &mut buf, 0)
 }
 
-// ── Step 2: Disc Key ──────────────────────────────────────────────────────
-
-// Issues READ DVD STRUCTURE format 0x02 (opcode 0xAD) purely for its
-// bus-auth side effect; returned bytes are unused.
+/// READ DVD STRUCTURE format 0x02 (disc key), for its effect on the drive only.
 fn read_disc_key(scsi: &mut dyn ScsiTransport, agid: u8) -> Result<()> {
-    // READ DVD STRUCTURE, format 0x02 (disc key), 2048+4 bytes
-    let alloc_len: u16 = 2048 + 4;
-    let mut cdb = [0u8; 12];
-    cdb[0] = crate::scsi::SCSI_READ_DISC_STRUCTURE;
-    // bytes 2-5: address = 0
-    cdb[6] = 0; // layer
-    cdb[7] = 0x02; // format = disc key
-    cdb[8] = (alloc_len >> 8) as u8;
-    cdb[9] = alloc_len as u8;
-    cdb[10] = agid << 6;
-
-    // Best-effort by design (the caller logs and continues), but a transport
-    // fault still has to be distinguishable from a drive that declined.
-    let mut buf = vec![0u8; alloc_len as usize];
-    css_scsi(scsi, &cdb, DataDirection::FromDevice, &mut buf, 0)?;
-
-    Ok(())
+    let mut buf = [0u8; 2048 + 4];
+    let [hi, lo] = (buf.len() as u16).to_be_bytes();
+    let op = SCSI_READ_DISC_STRUCTURE;
+    let cdb = [op, 0, 0, 0, 0, 0, 0, 0x02, hi, lo, agid << 6, 0];
+    css_scsi(scsi, &cdb, DataDirection::FromDevice, &mut buf, 0)
 }
 
-// ── CSSCryptKey ───────────────────────────────────────────────────────────
+/// A REPORT KEY or SEND KEY CDB of the CSS key class.
+fn key_cdb(opcode: u8, agid: u8, format: u8, len: u16) -> [u8; 12] {
+    let [hi, lo] = len.to_be_bytes();
+    let key = (agid << 6) | format;
+    [opcode, 0, 0, 0, 0, 0, 0, 0, hi, lo, key, 0]
+}
+
+fn agid_release_cdb(agid: u8) -> [u8; 12] {
+    key_cdb(SCSI_REPORT_KEY, agid, 0x3F, 0)
+}
+
+// ── CryptKey ──────────────────────────────────────────────────────────────
 
 fn crypt_key(key_type: usize, variant: u8, challenge: &[u8; 10]) -> [u8; 5] {
-    // key_type indexes PERM_CHALLENGE ([_;3]); variant indexes VARIANTS/
-    // PERM_VARIANT ([_;32]). Real (not debug-only) asserts catch an OOB index even
-    // in release; cost is nil on this once-per-disc path.
-    assert!(key_type < 3, "crypt_key: key_type out of range");
-    assert!((variant as usize) < 32, "crypt_key: variant out of range");
-    let perm = &PERM_CHALLENGE[key_type];
-    let mut scratch = [0u8; 10];
-    for i in 0..10 {
-        scratch[i] = challenge[perm[i]];
-    }
+    let scratch = PERM_CHALLENGE[key_type].map(|p| challenge[p]);
+    let variant = match key_type {
+        0 => variant,
+        _ => PERM_VARIANT[variant as usize],
+    } as usize;
+    let cse = VARIANTS[variant] ^ CRYPT_TAB2[variant];
 
-    let css_variant = match key_type {
-        0 => variant as usize,
-        1 => PERM_VARIANT[0][variant as usize] as usize,
-        _ => PERM_VARIANT[1][variant as usize] as usize,
-    };
-
-    let cse = VARIANTS[css_variant] ^ CRYPT_TAB2[css_variant];
-
-    let mut tmp1 = [0u8; 5];
-    for i in 0..5 {
-        tmp1[i] = scratch[5 + i] ^ SECRET[i] ^ CRYPT_TAB2[i];
-    }
-
-    let mut lfsr0: u32 = ((tmp1[0] as u32) << 17)
-        | ((tmp1[1] as u32) << 9)
-        | (((tmp1[2] as u32) & !7) << 1)
-        | 8
-        | (tmp1[2] as u32 & 7);
-
-    let mut lfsr1: u32 = ((tmp1[3] as u32) << 9) | 0x100 | (tmp1[4] as u32);
+    let seed: [u32; 5] =
+        std::array::from_fn(|i| u32::from(scratch[5 + i] ^ SECRET[i] ^ CRYPT_TAB2[i]));
+    let mut lfsr0 = (seed[0] << 17) | (seed[1] << 9) | ((seed[2] & !7) << 1) | 8 | (seed[2] & 7);
+    let mut lfsr1 = (seed[3] << 9) | 0x100 | seed[4];
 
     let mut bits = [0u8; 30];
     let mut carry: u32 = 0;
-    for idx in (0..30).rev() {
-        let mut val: u8 = 0;
-        for bit in 0..8u8 {
+    for val in bits.iter_mut().rev() {
+        for bit in 0..8 {
             let lfsr0_out = ((lfsr0 >> 24) ^ (lfsr0 >> 21) ^ (lfsr0 >> 20) ^ (lfsr0 >> 12)) & 1;
             lfsr0 = ((lfsr0 << 1) | lfsr0_out) & 0x1FFFFFF;
 
             let lfsr1_out = ((lfsr1 >> 16) ^ (lfsr1 >> 2)) & 1;
             lfsr1 = ((lfsr1 << 1) | lfsr1_out) & 0x1FFFF;
 
-            let combined = ((!lfsr1_out) & 1) + carry + ((!lfsr0_out) & 1);
-            carry = (combined >> 1) & 1;
-            val |= ((combined & 1) as u8) << bit;
-        }
-        bits[idx] = val;
-    }
-
-    let mut tmp1 = [scratch[0], scratch[1], scratch[2], scratch[3], scratch[4]];
-    let mut tmp2 = [0u8; 5];
-
-    // Round 1: bits[25..29] ^ scratch -> tmp1 (term from original scratch)
-    {
-        let mut term: u8 = 0;
-        for i in (0..5usize).rev() {
-            let idx = (bits[25 + i] ^ tmp1[i]) as usize;
-            let idx2 = (CRYPT_TAB1[idx] ^ (!CRYPT_TAB2[idx]) ^ cse) as usize;
-            tmp1[i] = CRYPT_TAB2[idx2] ^ CRYPT_TAB3[idx2] ^ term;
-            term = scratch[i]; // original challenge, NOT modified tmp1
-        }
-        tmp1[4] ^= tmp1[0];
-    }
-
-    // Round 2
-    {
-        let mut term: u8 = 0;
-        for i in (0..5usize).rev() {
-            let idx = (bits[20 + i] ^ tmp1[i]) as usize;
-            let idx2 = (CRYPT_TAB1[idx] ^ (!CRYPT_TAB2[idx]) ^ cse) as usize;
-            tmp2[i] = CRYPT_TAB2[idx2] ^ CRYPT_TAB3[idx2] ^ term;
-            term = tmp1[i];
-        }
-        tmp2[4] ^= tmp2[0];
-    }
-
-    // Round 3 (uses CRYPT_TAB0)
-    {
-        let mut term: u8 = 0;
-        for i in (0..5usize).rev() {
-            let idx = (bits[15 + i] ^ tmp2[i]) as usize;
-            let idx2 = (CRYPT_TAB1[idx] ^ (!CRYPT_TAB2[idx]) ^ cse) as usize;
-            let idx3 = (CRYPT_TAB2[idx2] ^ CRYPT_TAB3[idx2] ^ term) as usize;
-            tmp1[i] = CRYPT_TAB0[idx3] ^ CRYPT_TAB2[idx3];
-            term = tmp2[i];
-        }
-        tmp1[4] ^= tmp1[0];
-    }
-
-    // Round 4 (uses CRYPT_TAB0)
-    {
-        let mut term: u8 = 0;
-        for i in (0..5usize).rev() {
-            let idx = (bits[10 + i] ^ tmp1[i]) as usize;
-            let idx2 = (CRYPT_TAB1[idx] ^ (!CRYPT_TAB2[idx]) ^ cse) as usize;
-            let idx3 = (CRYPT_TAB2[idx2] ^ CRYPT_TAB3[idx2] ^ term) as usize;
-            tmp2[i] = CRYPT_TAB0[idx3] ^ CRYPT_TAB2[idx3];
-            term = tmp1[i];
-        }
-        tmp2[4] ^= tmp2[0];
-    }
-
-    // Round 5
-    {
-        let mut term: u8 = 0;
-        for i in (0..5usize).rev() {
-            let idx = (bits[5 + i] ^ tmp2[i]) as usize;
-            let idx2 = (CRYPT_TAB1[idx] ^ (!CRYPT_TAB2[idx]) ^ cse) as usize;
-            tmp1[i] = CRYPT_TAB2[idx2] ^ CRYPT_TAB3[idx2] ^ term;
-            term = tmp2[i];
-        }
-        tmp1[4] ^= tmp1[0];
-    }
-
-    // Round 6
-    let mut key = [0u8; 5];
-    {
-        let mut term: u8 = 0;
-        for i in (0..5usize).rev() {
-            let idx = (bits[i] ^ tmp1[i]) as usize;
-            let idx2 = (CRYPT_TAB1[idx] ^ (!CRYPT_TAB2[idx]) ^ cse) as usize;
-            key[i] = CRYPT_TAB2[idx2] ^ CRYPT_TAB3[idx2] ^ term;
-            term = tmp1[i];
+            let combined = (lfsr1_out ^ 1) + carry + (lfsr0_out ^ 1);
+            carry = combined >> 1;
+            *val |= ((combined & 1) as u8) << bit;
         }
     }
 
+    // Six rounds, the last bits first. The middle two also go through table 0; all but the
+    // last fold byte 0 into byte 4.
+    let mut key: [u8; 5] = std::array::from_fn(|i| scratch[i]);
+    for (round, bits) in bits.chunks_exact(5).enumerate().rev() {
+        let input = key;
+        let mut term = 0;
+        for i in (0..5).rev() {
+            let a = (bits[i] ^ input[i]) as usize;
+            let b = (CRYPT_TAB1[a] ^ !CRYPT_TAB2[a] ^ cse) as usize;
+            key[i] = CRYPT_TAB2[b] ^ CRYPT_TAB3[b] ^ term;
+            if matches!(round, 2 | 3) {
+                key[i] = CRYPT_TAB0[key[i] as usize] ^ CRYPT_TAB2[key[i] as usize];
+            }
+            term = input[i];
+        }
+        if round != 0 {
+            key[4] ^= key[0];
+        }
+    }
     key
 }
-
-// ── SCSI CDB builders ────────────────────────────────────────────────────
-
-fn report_key_cdb(agid: u8, format: u8, alloc_len: u16) -> [u8; 12] {
-    let mut cdb = [0u8; 12];
-    cdb[0] = crate::scsi::SCSI_REPORT_KEY;
-    cdb[8] = (alloc_len >> 8) as u8;
-    cdb[9] = alloc_len as u8;
-    cdb[10] = (agid << 6) | (format & 0x3F);
-    cdb
-}
-
-fn send_key_cdb(agid: u8, format: u8, param_len: u16) -> [u8; 12] {
-    let mut cdb = [0u8; 12];
-    cdb[0] = crate::scsi::SCSI_SEND_KEY;
-    cdb[8] = (param_len >> 8) as u8;
-    cdb[9] = param_len as u8;
-    cdb[10] = (agid << 6) | (format & 0x3F);
-    cdb
-}
-
-// ── Tests ─────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 #[path = "mod_tests.rs"]
