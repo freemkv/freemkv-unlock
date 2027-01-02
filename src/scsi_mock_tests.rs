@@ -91,6 +91,38 @@ impl Reply {
     }
 }
 
+/// A transport whose drive is the closure `f(cdb, direction, data, timeout_ms)`, for a test
+/// that looks at more than the CDB or answers by it.
+pub(crate) fn drive<F>(f: F) -> FnDrive<F>
+where
+    F: FnMut(&[u8], DataDirection, &mut [u8], u32) -> Result<ScsiResult>,
+{
+    FnDrive(f)
+}
+pub(crate) struct FnDrive<F>(F);
+impl<F> ScsiTransport for FnDrive<F>
+where
+    F: FnMut(&[u8], DataDirection, &mut [u8], u32) -> Result<ScsiResult>,
+{
+    fn execute(
+        &mut self,
+        cdb: &[u8],
+        direction: DataDirection,
+        data: &mut [u8],
+        timeout_ms: u32,
+    ) -> Result<ScsiResult> {
+        (self.0)(cdb, direction, data, timeout_ms)
+    }
+}
+/// An answer with this status and transfer count, and no sense.
+pub(crate) fn answer(status: u8, bytes_transferred: usize) -> Result<ScsiResult> {
+    Ok(ScsiResult {
+        status,
+        bytes_transferred,
+        sense: [0u8; 32],
+    })
+}
+
 fn sense_buf(sense_key: u8, asc: u8, ascq: u8) -> [u8; 32] {
     let mut b = [0u8; 32];
     b[2] = sense_key & 0x0F;

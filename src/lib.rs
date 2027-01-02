@@ -214,18 +214,6 @@ pub(crate) fn fallthrough(
     }
 }
 
-/// Name of the first firmware unlocker (freemkv, then LD) that
-/// [claims](Unlocker::claims) this drive by identity, or `None`. A pure lookup
-/// — does NOT touch the drive or unlock anything. The disc-kind-keyed
-/// unlockers (AACS / CSS) claim no drive, so they never match here.
-pub fn unlocker_name(drive_id: &DriveId) -> Option<&'static str> {
-    let chain: [&dyn Unlocker; 2] = [&FreemkvUnlocker::new(), &LdUnlocker::new()];
-    chain
-        .into_iter()
-        .find(|u| u.claims(drive_id))
-        .map(|u| u.name())
-}
-
 #[cfg(test)]
 #[path = "lib_tests.rs"]
 mod tests;

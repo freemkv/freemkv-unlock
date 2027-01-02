@@ -283,49 +283,13 @@ impl FirmwareIdentity {
     }
 }
 
-/// Where the freemkv command implementation lives.
+/// What answers the freemkv commands, as an IDENTITY reply names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Implementation {
-    /// Existing flashed firmware, without the optional capability extension.
+    /// Flashed firmware, without the optional extension.
     Firmware,
-    /// Pioneer runtime implementation.
+    /// The Pioneer runtime hook.
     PioneerRuntime,
-}
-
-/// Supported requests, independent of their current on/off state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Capabilities {
-    implementation: Implementation,
-}
-impl Capabilities {
-    /// The Pioneer runtime's requests: what [`pioneer_identity`] parses to.
-    pub(crate) const PIONEER_RUNTIME: Self = Self {
-        implementation: Implementation::PioneerRuntime,
-    };
-    /// Implementation selected by the validated identity descriptor.
-    pub fn implementation(self) -> Implementation {
-        self.implementation
-    }
-    /// Whether this implementation can perform a particular SET request.
-    pub fn supports_set(self, feature: Feature, state: u8) -> bool {
-        match self.implementation {
-            Implementation::Firmware => true,
-            Implementation::PioneerRuntime => {
-                feature != Feature::Speed
-                    && (feature != Feature::Encryption
-                        || matches!(state, STATE_OFF | STATE_ON | STATE_PASSTHROUGH))
-            }
-        }
-    }
-}
-
-/// Identity plus the implementation's supported requests. Legacy identity parsing
-/// remains available through `FirmwareIdentity`; this descriptor must be used
-/// before choosing a hardware backend or issuing a recipe.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProtocolIdentity {
-    pub identity: FirmwareIdentity,
-    pub capabilities: Capabilities,
 }
 
 // Extension: magic, version, implementation, SET and GET bitmaps. Version five
@@ -333,29 +297,34 @@ pub struct ProtocolIdentity {
 // Unknown nonzero extensions fail closed, independently of legacy state bytes.
 const EXTENSION_OFFSET: usize = 32;
 const PIONEER_EXTENSION: &[u8; 8] = b"FMCP\x05\x01\x6c\x00";
-impl ProtocolIdentity {
+
+impl Implementation {
+    /// Parse a whole IDENTITY reply; `None` if it is not one this crate can drive.
     pub fn parse(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != MEMREAD_LEN {
+        if bytes.len() != MEMREAD_LEN || !FirmwareIdentity::parse(bytes)?.is_supported() {
             return None;
         }
-        let identity = FirmwareIdentity::parse(bytes)?;
-        if !identity.is_supported() {
+        let tail = &bytes[EXTENSION_OFFSET..];
+        let rest = tail.strip_prefix(PIONEER_EXTENSION);
+        if !rest.unwrap_or(tail).iter().all(|b| *b == 0) {
             return None;
         }
-        let tail = bytes.get(EXTENSION_OFFSET..).unwrap_or_default();
-        let implementation = if tail.iter().all(|b| *b == 0) {
-            Implementation::Firmware
-        } else if tail.starts_with(PIONEER_EXTENSION)
-            && tail[PIONEER_EXTENSION.len()..].iter().all(|b| *b == 0)
-        {
-            Implementation::PioneerRuntime
-        } else {
-            return None;
-        };
-        Some(Self {
-            identity,
-            capabilities: Capabilities { implementation },
+        Some(match rest {
+            Some(_) => Self::PioneerRuntime,
+            None => Self::Firmware,
         })
+    }
+
+    /// Whether this implementation can perform a particular SET request.
+    pub fn supports_set(self, feature: Feature, state: u8) -> bool {
+        match (self, feature) {
+            (Self::Firmware, _) => true,
+            (Self::PioneerRuntime, Feature::Speed) => false,
+            (Self::PioneerRuntime, Feature::Encryption) => {
+                matches!(state, STATE_OFF | STATE_ON | STATE_PASSTHROUGH)
+            }
+            (Self::PioneerRuntime, _) => true,
+        }
     }
 }
 
@@ -373,69 +342,50 @@ pub(crate) fn pioneer_identity() -> [u8; MEMREAD_LEN] {
 
 #[cfg(test)]
 mod tests {
+    use super::Implementation::{Firmware, PioneerRuntime};
     use super::*;
+
+    /// The runtime answers a SET of every feature but Speed, and its identity says so.
     #[test]
-    fn runtime_support_is_distinct_from_state() {
-        let id = ProtocolIdentity::parse(&pioneer_identity()).unwrap();
-        assert_eq!(id.capabilities, Capabilities::PIONEER_RUNTIME);
-        assert_eq!(
-            id.capabilities.implementation(),
-            Implementation::PioneerRuntime
-        );
+    fn supported_sets_match_the_advertised_bitmap() {
+        let mut bitmap = 0u8;
         for f in ALL_FEATURES {
+            bitmap |= u8::from(PioneerRuntime.supports_set(f, STATE_OFF)) << f as u8;
             for s in [STATE_OFF, STATE_ON, STATE_PASSTHROUGH, 2, 254] {
+                let known = f != Feature::Encryption || ![2, 254].contains(&s);
                 assert_eq!(
-                    id.capabilities.supports_set(f, s),
-                    f != Feature::Speed
-                        && (f != Feature::Encryption
-                            || matches!(s, STATE_OFF | STATE_ON | STATE_PASSTHROUGH))
+                    PioneerRuntime.supports_set(f, s),
+                    f != Feature::Speed && known
                 );
+                assert!(Firmware.supports_set(f, s));
             }
         }
+        // No GET extensions in the last byte.
+        assert_eq!(*PIONEER_EXTENSION, *b"FMCP\x05\x01\x6c\x00");
+        assert_eq!(PIONEER_EXTENSION[6], bitmap);
     }
+
+    /// Only a whole reply with no extension or exactly this one is driven. Versions 1 and 4
+    /// are older runtimes; version 4 acknowledged Speed without changing it.
     #[test]
-    fn pioneer_set_bitmap_advertises_exactly_the_supported_features() {
-        let bitmap = PIONEER_EXTENSION[6];
-        let caps = Capabilities::PIONEER_RUNTIME;
-        let mut expected = 0u8;
-        for f in ALL_FEATURES {
-            if caps.supports_set(f, STATE_OFF) {
-                expected |= 1 << f as u8;
-            }
-        }
-        assert_eq!(bitmap, expected);
-        assert_eq!(bitmap & 1 << Feature::Speed as u8, 0);
-        assert_eq!(&PIONEER_EXTENSION[..6], b"FMCP\x05\x01");
-        assert_eq!(PIONEER_EXTENSION[7], 0, "no GET extensions");
-    }
-    #[test]
-    fn version_four_runtime_that_acknowledged_speed_fails_closed() {
-        let mut v4 = pioneer_identity();
-        v4[EXTENSION_OFFSET..EXTENSION_OFFSET + 8].copy_from_slice(b"FMCP\x04\x01\x6e\x00");
-        assert!(ProtocolIdentity::parse(&v4).is_none());
-    }
-    #[test]
-    fn unknown_and_truncated_extensions_never_become_legacy() {
-        let bytes = pioneer_identity();
+    fn unknown_and_truncated_extensions_fail_closed() {
+        let runtime = pioneer_identity();
+        assert_eq!(Implementation::parse(&runtime), Some(PioneerRuntime));
+        let mut flashed = runtime;
+        flashed[32..].fill(0);
+        assert_eq!(Implementation::parse(&flashed), Some(Firmware));
         for n in 0..64 {
-            assert!(ProtocolIdentity::parse(&bytes[..n]).is_none());
+            assert_eq!(Implementation::parse(&runtime[..n]), None);
         }
-        for offset in 32..40 {
-            let mut bad = bytes;
+        for offset in 32..64 {
+            let mut bad = runtime;
             bad[offset] ^= 0x80;
-            assert!(ProtocolIdentity::parse(&bad).is_none());
+            assert_eq!(Implementation::parse(&bad), None, "byte {offset}");
         }
-        let mut old_runtime = bytes;
-        old_runtime[36] = 1;
-        assert!(ProtocolIdentity::parse(&old_runtime).is_none());
-        let mut legacy = bytes;
-        legacy[32..].fill(0);
-        assert_eq!(
-            ProtocolIdentity::parse(&legacy)
-                .unwrap()
-                .capabilities
-                .implementation(),
-            Implementation::Firmware
-        );
+        for (version, sets) in [(1, 0x6c), (4, 0x6e)] {
+            let mut old = runtime;
+            (old[36], old[38]) = (version, sets);
+            assert_eq!(Implementation::parse(&old), None, "version {version}");
+        }
     }
 }
