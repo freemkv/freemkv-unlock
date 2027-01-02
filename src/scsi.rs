@@ -228,6 +228,14 @@ impl ScsiSense {
     pub fn is_illegal_request(&self) -> bool {
         self.sense_key == 0x05
     }
+    /// The drive refuses the command because the medium's format is one it cannot
+    /// authenticate: ILLEGAL REQUEST with ASC 0x30 (the "incompatible medium/format"
+    /// family — e.g. 0x30/0x02 CANNOT READ MEDIUM – INCOMPATIBLE FORMAT, 0x30/0x05).
+    /// A UHD (AACS 2.0) disc in an AACS 1.0 Blu-ray drive answers the AGID allocation this
+    /// way: no host certificate can change it, so the cert route is over for this disc.
+    pub fn is_incompatible_medium(&self) -> bool {
+        self.is_illegal_request() && self.asc == 0x30
+    }
 }
 
 /// SCSI status byte for a transport-layer failure (bridge crash / disconnect).

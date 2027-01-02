@@ -34,6 +34,11 @@ pub enum CertRouteFailure {
     DriveCertInvalid,
     /// The login could not start: the drive gave no AGID.
     DriveFault,
+    /// The drive refused the login because this disc's format is incompatible with it
+    /// (ILLEGAL REQUEST / incompatible-format on AGID allocation) — typically a UHD
+    /// (AACS 2.0) disc in an AACS 1.0 Blu-ray drive. No host certificate can change it;
+    /// this disc needs a UHD-capable drive or a firmware unlocker.
+    DriveIncompatible,
     /// The login worked, but the drive gave no Volume ID.
     VidUnavailable,
     /// The caller's Stop ended the route.

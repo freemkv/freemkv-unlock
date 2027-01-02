@@ -26,6 +26,11 @@ pub enum Error {
     /// mispaired keydb entry — so shipping the signature would only earn an
     /// opaque "KEY NOT ESTABLISHED" from the drive. Fail fast, host-side.
     AacsHostSignVerify,
+    /// The drive refused to start the AACS login for this medium: it answered the AGID
+    /// allocation with ILLEGAL REQUEST / incompatible-format (ASC 0x30). A UHD (AACS 2.0)
+    /// disc in an AACS 1.0 Blu-ray drive does this. No host certificate can change it, so
+    /// the cert route is over for this disc — distinct from a generic drive fault.
+    AacsDriveIncompatible,
     AacsNoKeys,
     AacsVidMac,
     AacsVidRead,
@@ -65,6 +70,7 @@ impl Error {
             Error::AacsKeyRejected => 7008,
             Error::AacsKeyVerify => 7009,
             Error::AacsHostSignVerify => 7016,
+            Error::AacsDriveIncompatible => 7017,
             Error::AacsNoKeys => 7010,
             Error::AacsVidMac => 7011,
             Error::AacsVidRead => 7012,

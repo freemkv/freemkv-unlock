@@ -68,6 +68,17 @@ impl Reply {
             ascq: 0x00,
         }
     }
+    /// `Ok` + CHECK CONDITION / ILLEGAL REQUEST with ASC 0x30 (incompatible
+    /// medium/format) — how a drive refuses the AACS login for a disc whose
+    /// format it cannot authenticate (a UHD disc in an AACS 1.0 drive).
+    pub(crate) fn incompatible_medium() -> Reply {
+        Reply::Sense {
+            status: SCSI_STATUS_CHECK_CONDITION,
+            sense_key: 0x05,
+            asc: 0x30,
+            ascq: 0x02,
+        }
+    }
     /// `Err` + CHECK CONDITION / ILLEGAL REQUEST — the same drive refusal as
     /// seen through a non-conforming transport.
     pub(crate) fn illegal_request_as_err() -> Reply {

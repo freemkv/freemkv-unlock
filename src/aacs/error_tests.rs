@@ -15,6 +15,7 @@ fn code_is_stable_per_variant() {
     assert_eq!(Error::AacsKeyRejected.code(), 7008);
     assert_eq!(Error::AacsKeyVerify.code(), 7009);
     assert_eq!(Error::AacsHostSignVerify.code(), 7016);
+    assert_eq!(Error::AacsDriveIncompatible.code(), 7017);
     assert_eq!(Error::AacsNoKeys.code(), 7010);
     assert_eq!(Error::AacsVidMac.code(), 7011);
     assert_eq!(Error::AacsVidRead.code(), 7012);
